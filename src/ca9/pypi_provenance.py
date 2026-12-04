@@ -16,6 +16,7 @@ errors, a missing version and a project with no earlier stable release are unkno
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -79,7 +80,13 @@ def check_pypi_provenance(
         return cached
     try:
         result = _check(project, version, target)
-    except (FetchError, urllib.error.URLError, OSError, ValueError) as exc:
+    except (
+        FetchError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        OSError,
+        ValueError,
+    ) as exc:
         return _result("unknown", reason=f"PyPI lookup failed ({exc})")
     result["source"] = "pypi"
     if result["status"] in {"ok", "regressed"}:

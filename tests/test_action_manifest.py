@@ -292,3 +292,138 @@ def test_review_rejects_invalid_output_locations(tmp_path, tmp_path_factory, rev
     assert not (tmp_path / path).exists()
     assert not (outside / "new.json").exists()
     assert not any(row.startswith(("report-written=true", "output-path=")) for row in outputs)
+
+
+def test_action_runs_pr_review_command_and_defaults_to_markdown(tmp_path):
+    subprocess.run(["git", "-C", str(tmp_path), "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.email", "dev@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.name", "Dev"],
+        check=True,
+        capture_output=True,
+    )
+    (tmp_path / ".npmrc").write_text("ignore-scripts=true\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", ".npmrc"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "commit", "-m", "base"],
+        check=True,
+        capture_output=True,
+    )
+    base_sha = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (tmp_path / ".npmrc").write_text("ignore-scripts=false\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", ".npmrc"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "commit", "-m", "head"],
+        check=True,
+        capture_output=True,
+    )
+
+    step, outputs = run_action_step(
+        tmp_path,
+        CA9_COMMAND="pr-review",
+        CA9_BASE_REF=base_sha,
+        CA9_HEAD_REF="HEAD",
+        CA9_OFFLINE="true",
+        CA9_FORMAT="",
+        CA9_OUTPUT="",
+    )
+    assert step.returncode == 0, step.stderr
+    assert "exit-code=1" in outputs
+    assert "report-written=true" in outputs
+    assert "effective-format=markdown" in outputs
+    report_md = (tmp_path / "ca9-review.md").read_text()
+    assert "<!-- ca9-pr-review -->" in report_md
+    assert "Install Hardening Regressions" in report_md
+
+
+def test_action_rejects_format_override_in_extra_args_and_non_markdown_pr_comment(tmp_path):
+    (tmp_path / "input.json").write_text('{"Results": []}')
+    step, _ = run_action_step(tmp_path, CA9_EXTRA_ARGS="-f json")
+    assert step.returncode == 2
+    assert "Do not pass '-f' in extra-args" in step.stderr
+
+    step2, _ = run_action_step(
+        tmp_path, CA9_COMMAND="pr-review", CA9_FORMAT="json", CA9_COMMENT_PR="true"
+    )
+    assert step2.returncode == 64
+    assert "comment-pr requires markdown" in step2.stderr
+
+
+def test_post_pr_comment_ignores_spoofed_author_closes_markdown_and_handles_fork_403(
+    tmp_path, monkeypatch
+):
+    import urllib.error
+
+    from scripts.post_pr_comment import (
+        STICKY_MARKER,
+        truncate_comment_body,
+        upsert_pr_comment,
+    )
+    from scripts.post_pr_comment import (
+        main as post_main,
+    )
+
+    calls = []
+
+    def fake_request(url, *, token, method="GET", payload=None):
+        calls.append((method, url, payload))
+        if method == "GET" and url.endswith("/user"):
+            return {"login": "github-actions[bot]"}
+        if method == "GET":
+            return [
+                {"id": 11, "body": f"{STICKY_MARKER}\nspoofed", "user": {"login": "attacker"}},
+                {
+                    "id": 42,
+                    "body": f"{STICKY_MARKER}\nold body",
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ]
+        return {"id": 42}
+
+    res = upsert_pr_comment(
+        api_url="https://api.github.com",
+        repository="org/repo",
+        pr_number=7,
+        token="tok",
+        body="## new review",
+        request_fn=fake_request,
+    )
+    assert res["action"] == "updated"
+    assert res["comment_id"] == 42
+    patch_call = next(c for c in calls if c[0] == "PATCH")
+    assert patch_call[1].endswith("/repos/org/repo/issues/comments/42")
+
+    long_md = (
+        "<details><summary>diff</summary>\n\n```diff\n" + ("+line\n" * 400) + "```\n</details>"
+    )
+    truncated = truncate_comment_body(long_md, limit=300)
+    assert len(truncated) <= 300
+    assert truncated.count("```") % 2 == 0
+    assert "</details>" in truncated
+
+    report = tmp_path / "review.md"
+    report.write_text(f"{STICKY_MARKER}\n## clean")
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 9}}))
+    summary = tmp_path / "step_summary.md"
+    monkeypatch.setenv("GITHUB_TOKEN", "readonly-fork-tok")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(
+        "scripts.post_pr_comment.upsert_pr_comment",
+        lambda **kw: (_ for _ in ()).throw(
+            urllib.error.HTTPError("https://api.github.com", 403, "Forbidden", {}, None)
+        ),
+    )
+    assert post_main([str(report)]) == 0
+    assert "## clean" in summary.read_text()

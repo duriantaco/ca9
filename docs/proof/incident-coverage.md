@@ -44,11 +44,12 @@ malware, and run static artifact heuristics when a hash-pinned artifact is avail
 It still does not execute packages in a sandbox, so dynamic import-time behavior remains
 outside the proof.
 
-The npm package compromise cases are partial because ca9 now parses `package-lock.json`
-inventory, can classify feed/OSV malicious npm advisories, verifies npm SRI tarballs, and
-statically inspects npm lifecycle/install-time malware patterns. It does not yet parse
-`pnpm-lock.yaml` or `yarn.lock`, and the npm analyzer is still heuristic rather than
-dynamic sandbox execution.
+The npm package compromise cases are partial because ca9 parses `package-lock.json`
+inventory (and `ca9 review` also diffs `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`,
+`Pipfile.lock`, and `requirements*.txt`), classifies feed/OSV malicious advisories, verifies
+npm SRI tarballs, and statically inspects npm lifecycle/install-time malware patterns. `ca9 inventory`
+and `ca9 vet` do not yet build full transitive graphs for `pnpm-lock.yaml` or `yarn.lock`, and
+artifact inspection remains static rather than dynamic sandbox execution.
 
 The Actions/OIDC compromise case now exercises the GitHub Actions workflow scanner for
 `pull_request_target`, OIDC token scope, broad write permissions, mutable action refs,
@@ -71,3 +72,51 @@ controls outside ca9.
 When ca9 gains a new detector, update the relevant fixture expectation only after the
 fixture proves the detector handles the incident evidence. Every public claim should map
 to at least one replay fixture or real-repo validation entry.
+
+---
+
+## Verbatim CI Publish-Job Incident Replays (Offline CI Suite)
+
+`tests/test_ci_publish_rules.py` replays **unmodified upstream workflow files** from five
+2025–2026 supply-chain compromises on every CI run (`tests/fixtures/ci_incidents/`), exercising
+`ca9.api.audit_workflows` (also wired into `ca9 protect` and `ca9 review`):
+
+| Upstream target | Fixture provenance | Key signals proven |
+|---|---|---|
+| `subquery/subql@506863d` | Verbatim unmodified workflow | Unverified download into publish, dispatchable/unpinned publish pipeline |
+| `nrwl/nx@400e3003d7` | Verbatim unmodified workflow | Credentialed publish-job exposure |
+| `BerriAI/litellm@8a3aa4d3` | Verbatim unmodified workflow | Unpinned tool in credentialed publish job |
+| `TanStack/router@b1c061af` | Verbatim unmodified workflow | OIDC / credentialed publish-job exposure |
+| `cap-js/cds-dbs@6f88226615` | Verbatim unmodified workflow | Credentialed publish-job exposure |
+
+Run locally:
+
+```bash
+pytest tests/test_ci_publish_rules.py -v
+```
+
+## Behavioral Upgrade-Review Replay & Benign False-Positive Eval
+
+`scripts/upgrade_review_eval.py` evaluates `ca9.api.review_upgrades` (the engine behind
+`ca9 review [BASE..HEAD]` and `review_dependency_upgrade` in `ca9-mcp`) against:
+
+- **21 real 2025–2026 npm and PyPI compromises** (including `litellm` 1.82.7/1.82.8/1.107.0,
+  `axios` 1.14.1 + `plain-crypto-js` 4.2.1, `chalk` 5.6.1, `@subql/common`, `nx` 21.5.0,
+  `@tanstack/react-router` 1.169.5, `@cap-js/sqlite` 2.2.2, `@ctrl/tinycolor` 4.1.1,
+  `telnyx` 4.87.1, `xinference` 2.6.0, `tensorlake` 0.5.144, `gpsea`, `fetch-page-assets` 1.2.9,
+  and an explicit expected-miss control `postmark-mcp` 1.0.16 for pure business-logic BCC exfil).
+  **Transparency note:** 20 of the 21 cases pair the real neighboring clean release with an inert
+  reconstruction of the compromised payload because registries remove live malware; the canary
+  case (`@subql/common`) uses the live artifact.
+- **229 benign npm/PyPI releases** (127 popular + 52 held-out + 50 new packages) to measure
+  false-positive rates alongside adversarial bypass/evasion unit suites
+  (`tests/test_upgrade_review_bypasses.py`, `tests/test_upgrade_review_evasions.py`).
+
+## Adversarial Agent & IDE Config Suite
+
+`tests/test_agent_config.py` (138 offline tests) proves `ca9.agent_config` (wired into
+`ca9 protect`, `ca9 review`, `ca9 guard`, and `ca9-mcp`) against `.claude`, `.cursor`,
+`.codex`, `.gemini`, `.vscode`, `.kiro`, `.zed`, `opencode`, `.roo`, `.windsurf`, `.amazonq`,
+and `.mcp.json` attacks including JSONC duplicate-key evasion, symlink traversal, `folderOpen`
+transitive tasks, `ANTHROPIC_BASE_URL` hijacking, disguised script extensions, whitespace
+padding, unpinned `npx`/`uvx`/`docker` MCP launchers, and AI brand impersonation.

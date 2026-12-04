@@ -16,6 +16,7 @@ from ca9 import __version__
 from ca9.config import find_config, load_config
 from ca9.coverage_provider import resolve_coverage
 from ca9.engine import analyze
+from ca9.guard.cli import guard_group
 from ca9.models import Report
 from ca9.parsers import detect_parser
 from ca9.policy import apply_policy
@@ -298,6 +299,120 @@ def setup_shell_cmd(
         click.echo(format_shell_setup(result))
 
 
+@setup_group.command(name="claude")
+@click.option("--print", "print_only", is_flag=True, help="Print hook JSON without editing.")
+@click.option("--install", is_flag=True, help="Install the ca9 PreToolUse hook.")
+@click.option(
+    "--scope",
+    type=click.Choice(["user", "project"]),
+    default="user",
+    show_default=True,
+    help="Target ~/.claude/settings.json (user) or .claude/settings.local.json (project).",
+)
+@click.option(
+    "--settings",
+    "settings_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Explicit Claude settings JSON path.",
+)
+@click.option(
+    "-f",
+    "--format",
+    "output_format",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    show_default=True,
+)
+def setup_claude_cmd(
+    print_only: bool,
+    install: bool,
+    scope: str,
+    settings_path: Path | None,
+    output_format: str,
+) -> None:
+    """Print or install the ca9 PreToolUse supply-chain guardrail hook for Claude Code."""
+    from ca9.guard.setup import (
+        claude_setup_snippet,
+        default_claude_settings_path,
+        install_claude_hook,
+    )
+
+    if print_only == install:
+        raise click.ClickException("choose exactly one of --print or --install")
+    if print_only:
+        click.echo(claude_setup_snippet(), nl=False)
+        return
+    target = settings_path or default_claude_settings_path(scope=scope)
+    try:
+        result = install_claude_hook(target)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    if output_format == "json":
+        click.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        click.echo(f"Claude Code hook {result.action}: {result.settings_path}")
+        if result.backup_path:
+            click.echo(f"Backup written to: {result.backup_path}")
+
+
+@setup_group.command(name="cursor")
+@click.option("--print", "print_only", is_flag=True, help="Print hook JSON without editing.")
+@click.option("--install", is_flag=True, help="Install the ca9 beforeShellExecution hook.")
+@click.option(
+    "--scope",
+    type=click.Choice(["project", "user"]),
+    default="project",
+    show_default=True,
+    help="Target .cursor/hooks.json (project) or ~/.cursor/hooks.json (user).",
+)
+@click.option(
+    "--path",
+    "hooks_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+    help="Explicit Cursor hooks.json path.",
+)
+@click.option(
+    "-f",
+    "--format",
+    "output_format",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    show_default=True,
+)
+def setup_cursor_cmd(
+    print_only: bool,
+    install: bool,
+    scope: str,
+    hooks_path: Path | None,
+    output_format: str,
+) -> None:
+    """Print or install the ca9 supply-chain guardrail hook for Cursor."""
+    from ca9.guard.setup import (
+        cursor_setup_snippet,
+        default_cursor_hooks_path,
+        install_cursor_hook,
+    )
+
+    if print_only == install:
+        raise click.ClickException("choose exactly one of --print or --install")
+    if print_only:
+        click.echo(cursor_setup_snippet(), nl=False)
+        return
+    target = hooks_path or default_cursor_hooks_path(scope=scope)
+    try:
+        result = install_cursor_hook(target)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    if output_format == "json":
+        click.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        click.echo(f"Cursor hook {result.action}: {result.settings_path}")
+        if result.backup_path:
+            click.echo(f"Backup written to: {result.backup_path}")
+
+
 @main.group(name="teardown")
 def teardown_group() -> None:
     """Remove ca9-owned integrations."""
@@ -328,6 +443,86 @@ def teardown_shell_cmd(profile_path: Path | None, output_format: str) -> None:
         click.echo(json.dumps(result.to_dict(), indent=2))
     else:
         click.echo(format_shell_teardown(result))
+
+
+@teardown_group.command(name="claude")
+@click.option(
+    "--scope",
+    type=click.Choice(["user", "project"]),
+    default="user",
+    show_default=True,
+)
+@click.option(
+    "--settings",
+    "settings_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+)
+@click.option(
+    "-f",
+    "--format",
+    "output_format",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    show_default=True,
+)
+def teardown_claude_cmd(
+    scope: str,
+    settings_path: Path | None,
+    output_format: str,
+) -> None:
+    """Remove the ca9 guard hook from Claude Code settings."""
+    from ca9.guard.setup import default_claude_settings_path, teardown_claude_hook
+
+    target = settings_path or default_claude_settings_path(scope=scope)
+    try:
+        result = teardown_claude_hook(target)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    if output_format == "json":
+        click.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        click.echo(f"Claude Code hook {result.action}: {result.settings_path}")
+
+
+@teardown_group.command(name="cursor")
+@click.option(
+    "--scope",
+    type=click.Choice(["project", "user"]),
+    default="project",
+    show_default=True,
+)
+@click.option(
+    "--path",
+    "hooks_path",
+    type=click.Path(dir_okay=False, path_type=Path),
+    default=None,
+)
+@click.option(
+    "-f",
+    "--format",
+    "output_format",
+    type=click.Choice(["table", "json"]),
+    default="table",
+    show_default=True,
+)
+def teardown_cursor_cmd(
+    scope: str,
+    hooks_path: Path | None,
+    output_format: str,
+) -> None:
+    """Remove the ca9 guard hook from Cursor hooks.json."""
+    from ca9.guard.setup import default_cursor_hooks_path, teardown_cursor_hook
+
+    target = hooks_path or default_cursor_hooks_path(scope=scope)
+    try:
+        result = teardown_cursor_hook(target)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from None
+    if output_format == "json":
+        click.echo(json.dumps(result.to_dict(), indent=2))
+    else:
+        click.echo(f"Cursor hook {result.action}: {result.settings_path}")
 
 
 @main.group(name="doctor")
@@ -1072,7 +1267,13 @@ def inventory_cmd(
     "--scan-workflows/--no-scan-workflows",
     default=True,
     show_default=True,
-    help="Scan local GitHub Actions workflows for risky trust boundaries.",
+    help="Scan local CI workflows and publish jobs for risky trust boundaries.",
+)
+@click.option(
+    "--scan-agent-configs/--no-scan-agent-configs",
+    default=True,
+    show_default=True,
+    help="Scan committed AI agent, IDE, and MCP config files (.claude, .cursor, .vscode, .mcp.json).",
 )
 @click.pass_context
 def protect_cmd(
@@ -1083,8 +1284,9 @@ def protect_cmd(
     output_path: Path | None,
     policy_path: Path | None,
     scan_workflows: bool,
+    scan_agent_configs: bool,
 ) -> None:
-    """Report whether this repository's dependency installs are protected."""
+    """Report repository supply-chain, CI publish-job, and AI agent trust posture."""
     from ca9.package_feed import FeedError
     from ca9.package_policy import load_effective_package_policy, validate_package_policy
     from ca9.protect import (
@@ -1110,6 +1312,7 @@ def protect_cmd(
             repo_path,
             package_policy,
             scan_workflows=scan_workflows,
+            scan_agent_configs=scan_agent_configs,
         )
     except (FeedError, ValueError) as exc:
         raise click.ClickException(str(exc)) from None
@@ -1338,7 +1541,11 @@ def vet_cmd(
         except FeedError as exc:
             raise click.ClickException(str(exc)) from None
     if package_policy.malware.enabled:
-        from ca9.package_feed import FeedError, package_malware_findings
+        from ca9.package_feed import (
+            FeedError,
+            package_malware_findings,
+            package_suspicious_findings,
+        )
 
         try:
             malware_findings, malware_feed_warnings = package_malware_findings(
@@ -1347,6 +1554,12 @@ def vet_cmd(
             )
             policy_findings.extend(malware_findings)
             feed_warnings.extend(malware_feed_warnings)
+            suspicious_findings, suspicious_warnings = package_suspicious_findings(
+                inventory.packages,
+                package_policy,
+            )
+            policy_findings.extend(suspicious_findings)
+            feed_warnings.extend(suspicious_warnings)
         except FeedError as exc:
             raise click.ClickException(str(exc)) from None
 
@@ -2340,7 +2553,14 @@ def cap_gate_cmd(diff_path: Path, policy_path: str) -> None:
         raise click.ClickException(result["error"])
 
     for rule in result.get("triggered_rules", []):
-        symbol = "FAIL" if rule["action"] == "block" else "WARN"
+        if rule["action"] == "block" or (
+            rule["action"] == "require_approval" and not rule.get("approved")
+        ):
+            symbol = "FAIL"
+        elif rule["action"] == "require_approval" and rule.get("approved"):
+            symbol = "APPROVED"
+        else:
+            symbol = "WARN"
         click.echo(f"  [{symbol}] {rule['id']}: {rule['message']}", err=True)
 
     decision = result["decision"]
@@ -2696,6 +2916,7 @@ def enrich_sbom_cmd(
 
 
 main.add_command(review_cmd)
+main.add_command(guard_group)
 
 
 if __name__ == "__main__":

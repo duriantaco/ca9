@@ -137,6 +137,7 @@ def supply_chain_report_to_table(report: SupplyChainReport) -> str:
 def remediation_hint(finding: Finding) -> str:
     hints = {
         "malware": "remove the package version, rotate exposed credentials if it ran, and upgrade to a clean release",
+        "suspicious_release": "inspect the behavioral upgrade diff with `ca9 review` or pin the previous stable release",
         "npm_publisher_change": "review the release and publisher history before accepting this dependency update",
         "untrusted_registry": "pin the dependency to a trusted index or add an explicit private-index policy",
         "dependency_confusion": "publish or pin the internal package only from the configured private index",
@@ -162,7 +163,11 @@ def remediation_hint(finding: Finding) -> str:
         "github_actions_untrusted_checkout": "do not check out or run pull request code in privileged workflow_run or issue_comment jobs",
         "github_actions_workflow_run_artifact": "treat artifacts from the triggering run as untrusted data and never execute them with write access",
     }
-    return hints.get(finding.signal_type, "")
+    hint = hints.get(finding.signal_type, "")
+    if hint:
+        return hint
+    raw = finding.metadata.get("remediation")
+    return str(raw) if isinstance(raw, str) and raw.strip() else ""
 
 
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "unknown": 4}

@@ -1,14 +1,14 @@
 ---
-title: ca9 | Python Package Security and Evidence-Backed SCA Triage
-description: Open source Python package security for evidence-backed SCA triage, supply-chain vetting, package inventory, malicious package behavior, and dependency policy gates.
+title: ca9 | Local Supply-Chain PR & Coding-Agent Gate
+description: Local, zero-SaaS supply-chain PR & coding-agent gate: npm/PyPI behavioral upgrade diffs, AI agent/MCP config audits, CI publish-job checks, and Python CVE reachability.
 ---
 
 # ca9
 
-**Local, evidence-backed security for Python packages and SCA alerts.**
+**Local, zero-SaaS supply-chain PR & coding-agent gate for open-source packages.**
 
 <p align="center">
-  <img src="assets/ca9.png" alt="ca9 - Python package security" width="400">
+  <img src="assets/ca9.png" alt="ca9 - local supply-chain defense" width="400">
 </p>
 
 <p align="center">
@@ -18,86 +18,51 @@ description: Open source Python package security for evidence-backed SCA triage,
   <img src="https://img.shields.io/badge/Skylos-A%2B%20%2899%29-brightgreen" alt="Skylos A+ (99)">
 </p>
 
-SCA tools such as Snyk, Dependabot, Trivy, pip-audit, and OSV report vulnerable packages in your dependency tree. **ca9** adds local package evidence, reachability analysis, supply-chain checks, and advisory metadata so Python teams can decide what to fix, block, suppress, or investigate.
+CVE scanners say **"0 vulnerabilities"** on zero-day dependency compromises, slopsquatted packages, poisoned `.claude`/`.cursor`/`.vscode` configs, weakened install cooldowns, and vulnerable CI publish jobs. **ca9** runs 100% locally or inside your own CI runner — zero SaaS, zero API keys, zero package code execution — across four real supply-chain trust boundaries.
 
-## What ca9 checks
+## Key capabilities
 
-ca9 combines conservative static and runtime signals for each vulnerability:
-
-1. **Static imports** - parses Python ASTs to see whether a vulnerable package or submodule is imported.
-2. **Dependency inventory** - scans declared dependencies, installed packages, and transitive relationships.
-3. **Supply-chain vetting** - checks lockfile evidence, package indexes, artifact hashes, malicious advisories, artifact static analysis, internal package policy, and license policy.
-4. **Coverage evidence** - reads `coverage.py` JSON to see whether vulnerable package code or known API call sites executed in tests.
-5. **Affected component extraction** - maps CVE metadata, advisories, commits, and curated rules to specific modules where possible.
-6. **Advisory metadata** - preserves aliases, CWE/CPE IDs, source URLs, timestamps, and cache freshness where inputs provide them.
-7. **Context enrichment** - can add confidence scores, OpenTelemetry production traces, EPSS/KEV threat intelligence, AI capability blast radius, and exploit path traces.
-
-## Key features
-
-- **Direct OSV scanning** with `ca9 scan`, so you can analyze installed or declared Python packages without a separate SCA report.
-- **Package inventory** with `ca9 inventory`, including native `fyn.lock` and npm `package-lock.json` support for resolved packages, artifacts, hashes/integrity values, groups, and dependency edges.
-- **Supply-chain gates** with `ca9 vet` for untrusted indexes, dependency confusion, malicious package advisories, artifact static analysis, and license policy.
-- **Protection posture** with `ca9 protect` for enforceable install workflows,
-  feed readiness, expiring exceptions, package decisions, and GitHub Actions
-  trust boundaries.
-- **SCA report parsing** for Snyk, Dependabot, Trivy, Grype, OSV-Scanner, and
-  pip-audit JSON.
-- **CI-friendly outputs** including table, JSON, SARIF, OpenVEX, Markdown, HTML, remediation plans, and machine-readable action plans.
-- **SBOM enrichment** for CycloneDX and SPDX documents.
-- **MCP server** for running reachability checks from LLM-powered tools.
-- **Small core dependency footprint**: the core package depends on `packaging`; CLI and MCP dependencies are optional extras.
+- **PR Behavioral Supply-Chain Review (`ca9 review origin/main...HEAD`)** — Statically diffs npm and PyPI lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `Pipfile.lock`, `requirements*.txt`), inspects old/new wheels and tarballs with sanitized unified code diff hunks, checks newly added packages for slopsquatting and Sentinel/OSV malware, catches install-hardening regressions, and flags newly added agent/IDE config risks and credentialed CI publish-job flaws.
+- **Coding-Agent Guardrail (`ca9 guard` + `ca9 setup claude|cursor`)** — Deterministic `PreToolUse` hook and MCP server (`ca9-mcp`) intercepting `pip`, `uv`, `uvx`, `npm`, `npx`, `pnpm`, `yarn`, `bun`, and `.claude`/`.cursor`/`.mcp.json` edits before execution.
+- **Repo & Agent Trust Posture (`ca9 protect .`)** — Single read-only audit of dependency workflows, malware + Sentinel feeds, committed AI agent/IDE configs (12+ tools), GitHub Actions + GitLab CI publish jobs, and package-manager hardening.
+- **Evidence-Backed Python CVE Reachability (`ca9 scan`, `ca9 check`)** — Local static/dynamic triage for Snyk, Dependabot, Trivy, Grype, OSV-Scanner, pip-audit, and OSV.dev with JSON, SARIF, OpenVEX, and CycloneDX/SPDX SBOM enrichment.
+- **Minimal core dependencies**: `click`, `packaging`, and `PyYAML` (plus `tomli` on Python 3.10); MCP server is an optional extra (`pip install "ca9[mcp]"`).
 
 ## Quick example
 
 ```bash
-pip install ca9[cli]
-ca9 scan --repo . --coverage coverage.json
-```
+pip install ca9
+ca9 feed update
 
-```
-CVE ID               Package   Severity  Verdict
---------------------------------------------------------------
-GHSA-abcd-1234       jinja2    high      UNREACHABLE (static)
-CVE-2024-5678        django    critical  REACHABLE
-GHSA-efgh-9012       urllib3   medium    UNREACHABLE (dynamic)
---------------------------------------------------------------
-Total: 3  |  Reachable: 1  |  Unreachable: 2  |  Inconclusive: 0
+# Review a PR branch across all 4 supply-chain surfaces
+ca9 review origin/main...HEAD
+
+# Audit a repo before opening it in Claude Code, Cursor, or CI
+ca9 protect .
+
+# Install the deterministic Claude Code PreToolUse hook
+ca9 setup claude --install
 ```
 
 ## Common workflows
 
 | Workflow | Command |
 |---|---|
-| Scan repository dependency versions with OSV | `ca9 scan --repo .` |
-| Inspect normalized package inventory | `ca9 inventory --repo . -f json` |
-| Run supply-chain risk checks | `ca9 vet --repo . --scan-artifacts` |
-| Check dependency-install protection | `ca9 protect --repo .` |
-| Gate internal package resolution | `ca9 vet --repo . --internal-package 'acme-*' --private-index https://packages.acme.internal/simple` |
-| Gate denied licenses | `ca9 vet --repo . --deny-license AGPL-3.0 --deny-license GPL-3.0` |
-| Run the supply-chain demo | `bash demo/supply_chain/run_demo.sh` |
-| Analyze supported SCA JSON, including Grype and OSV-Scanner | `ca9 check report.json --repo .` |
-| Add dynamic evidence | `ca9 check report.json --coverage coverage.json` |
-| Upload GitHub code scanning results | `ca9 check report.json -f sarif -o ca9.sarif` |
-| Generate OpenVEX statements | `ca9 check report.json -f vex -o openvex.json` |
-| Generate a human report | `ca9 check report.json -f markdown -o ca9-report.md` |
-| Enrich an SBOM | `ca9 enrich-sbom sbom.json --repo . -o sbom.ca9.json` |
-| Scan AI capabilities | `ca9 capabilities --repo . -f json -o aibom.json` |
-
-## Verdicts
-
-| Verdict | Meaning |
-|---|---|
-| `REACHABLE` | The vulnerable package, component, or known API usage is reachable from your application evidence. |
-| `UNREACHABLE (static)` | ca9 found enough static evidence to prove the package or affected submodule is not used. |
-| `UNREACHABLE (dynamic)` | The package is imported, but coverage evidence did not execute the affected package/component. |
-| `INCONCLUSIVE` | ca9 does not have enough evidence to prove reachable or unreachable. |
+| Review a PR branch (deps, hardening, agent configs, CI publish) | `ca9 review origin/main...HEAD` |
+| Audit repository & AI agent trust posture | `ca9 protect .` |
+| Install coding-agent PreToolUse guardrail | `ca9 setup claude --install` / `ca9 setup cursor --install` |
+| Test a package or install command locally | `ca9 guard check "pip install <pkg>"` |
+| Run supply-chain vetting & artifact scan | `ca9 vet . --scan-artifacts` |
+| Run mediated npm/pip installs | `ca9 run -- npm ci` / `ca9 run -- pip install -r requirements.txt` |
+| Scan repository dependency versions via OSV | `ca9 scan --repo .` |
+| Analyze SCA reports (Snyk, Dependabot, Trivy, Grype, OSV, pip-audit) | `ca9 check report.json --repo .` |
+| Enrich an SBOM with reachability verdicts | `ca9 enrich-sbom sbom.json --repo . -o sbom.ca9.json` |
 
 ## Next steps
 
 - [Install ca9](getting-started/installation.md)
-- [Run your first scan](getting-started/quickstart.md)
-- [Try the demos](demo.md)
-- [Review CLI options](guide/cli.md)
-- [Run supply-chain vetting](guide/supply-chain.md)
-- [Understand supported formats](guide/formats.md)
-- [Improve coverage evidence](guide/coverage.md)
+- [Where ca9 fits](guide/positioning.md)
+- [Dependency & PR review](guide/dependency-review.md)
+- [GitHub Action PR reviewer](integrations/github-action.md)
+- [MCP server](integrations/mcp.md)
+- [Incident replay coverage](proof/incident-coverage.md)

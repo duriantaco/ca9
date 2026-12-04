@@ -1,5 +1,5 @@
 name: ca9 Supply Chain Security
-description: Review dependency updates, check protection posture, and triage CVE reachability in GitHub Actions
+description: Run ca9 PR behavioral supply-chain review, repo/agent trust posture, and CVE reachability in GitHub Actions
 author: duriantaco
 
 branding:
@@ -8,7 +8,11 @@ branding:
 
 inputs:
   command:
-    description: ca9 command to run. Use scan, check, protect, or review. Review runs on a pull_request event.
+    description: >-
+      ca9 command to run. Use scan, check, protect, or review. Review runs on a
+      pull_request event for npm lockfiles; use pr-review for 4-surface
+      multi-ecosystem PR supply-chain review (npm/PyPI lockfiles, hardening
+      regressions, AI agent/MCP configs, and CI publish jobs).
     required: false
     default: scan
   report:
@@ -19,19 +23,50 @@ inputs:
     description: Repository path to analyze. For review, use a checkout inside GITHUB_WORKSPACE with both PR commits available.
     required: false
     default: "."
+  base-ref:
+    description: Base Git ref when command is pr-review (defaults to origin/<base_ref> on PRs or HEAD~1).
+    required: false
+    default: ""
+  head-ref:
+    description: Head Git ref when command is pr-review.
+    required: false
+    default: "HEAD"
+  context-lines:
+    description: Unified diff context lines around behavioral deltas when command is pr-review.
+    required: false
+    default: "12"
+  offline:
+    description: Skip registry/artifact downloads when command is pr-review.
+    required: false
+    default: "false"
+  comment-pr:
+    description: Post or update a sticky PR comment with the Markdown review report (requires pull-requests write permission).
+    required: false
+    default: "false"
   policy:
-    description: Package policy TOML path for command protect.
+    description: Package policy TOML path for command protect or pr-review.
     required: false
     default: ""
   scan-workflows:
-    description: Scan local GitHub Actions workflows when command is protect.
+    description: Scan local CI workflows and publish jobs when command is protect.
+    required: false
+    default: "true"
+  scan-agent-configs:
+    description: Scan committed AI agent, IDE, and MCP config files when command is protect.
     required: false
     default: "true"
   update-feed:
     description: >-
-      Install the hosted ca9 malware feed before command protect. The bundle is
-      checked with `gh attestation verify` against the ca9 feed workflow, and the
-      step fails if it cannot be verified.
+      Install the hosted ca9 malware and sentinel feed before command protect or
+      pr-review. When require-attestation is true, the bundle is checked with
+      `gh attestation verify` against the ca9 feed workflow, and the step fails
+      if it cannot be verified.
+    required: false
+    default: "true"
+  require-attestation:
+    description: >-
+      Require `gh attestation verify` when updating the hosted feed. Set to false
+      on minimal or non-GitHub runners without the gh CLI.
     required: false
     default: "true"
   coverage:
@@ -40,13 +75,14 @@ inputs:
     default: ""
   format:
     description: >-
-      Review supports json (default) and markdown. Other commands default to sarif.
-      Scan and check also support json, vex, remediation, action-plan, markdown,
-      html, and table. Protect also supports json, markdown, and table.
+      Review supports json (default) and markdown. pr-review supports markdown
+      (default), table, and json. Other commands default to sarif. Scan and check
+      also support json, vex, remediation, action-plan, markdown, html, and table.
+      Protect also supports json, markdown, and table.
     required: false
     default: ""
   output:
-    description: Output file path. Review defaults to ca9-review.json or ca9-review.md. Other commands default to ca9.sarif.
+    description: Output file path. Review defaults to ca9-review.json or ca9-review.md; pr-review defaults to ca9-review.md; other commands default to ca9.sarif.
     required: false
     default: ""
   proof-standard:
@@ -98,7 +134,7 @@ inputs:
     required: false
     default: "false"
   extra-args:
-    description: Additional ca9 CLI arguments split on shell whitespace.
+    description: Additional ca9 CLI arguments parsed with POSIX shell quoting (shlex).
     required: false
     default: ""
 
@@ -115,14 +151,20 @@ runs:
   steps:
     - name: Install ca9
       shell: bash
-      run: python -m pip install "${{ github.action_path }}[cli]"
+      run: python -m pip install "$GITHUB_ACTION_PATH"
 
     - name: Update ca9 feed (attested)
-      if: inputs.command == 'protect' && inputs.update-feed == 'true'
+      if: (inputs.command == 'protect' || (inputs.command == 'pr-review' && inputs.offline != 'true')) && inputs.update-feed == 'true'
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-      run: ca9 feed update --require-attestation
+        CA9_REQUIRE_ATTESTATION: ${{ inputs.require-attestation }}
+      run: |
+        if [[ "$CA9_REQUIRE_ATTESTATION" == "true" ]]; then
+          ca9 feed update --require-attestation
+        else
+          ca9 feed update
+        fi
 
     - name: Run ca9
       id: ca9
@@ -131,8 +173,15 @@ runs:
         CA9_COMMAND: ${{ inputs.command }}
         CA9_REPORT: ${{ inputs.report }}
         CA9_REPO: ${{ inputs.repo }}
+        CA9_BASE_REF: ${{ inputs.base-ref }}
+        CA9_HEAD_REF: ${{ inputs.head-ref }}
+        CA9_GITHUB_BASE_REF: ${{ github.base_ref }}
+        CA9_CONTEXT_LINES: ${{ inputs.context-lines }}
+        CA9_OFFLINE: ${{ inputs.offline }}
+        CA9_COMMENT_PR: ${{ inputs.comment-pr }}
         CA9_POLICY: ${{ inputs.policy }}
         CA9_SCAN_WORKFLOWS: ${{ inputs.scan-workflows }}
+        CA9_SCAN_AGENT_CONFIGS: ${{ inputs.scan-agent-configs }}
         CA9_COVERAGE: ${{ inputs.coverage }}
         CA9_FORMAT: ${{ inputs.format }}
         CA9_OUTPUT: ${{ inputs.output }}
@@ -153,9 +202,64 @@ runs:
         if [[ "$CA9_COMMAND" == "review" ]]; then
           exec python "$GITHUB_ACTION_PATH/scripts/run_pr_review.py"
         fi
-        if [[ "$CA9_COMMAND" != "scan" && "$CA9_COMMAND" != "check" && "$CA9_COMMAND" != "protect" ]]; then
-          echo "command must be 'scan', 'check', 'protect', or 'review'" >&2
+        if [[ "$CA9_COMMAND" != "scan" && "$CA9_COMMAND" != "check" && "$CA9_COMMAND" != "protect" && "$CA9_COMMAND" != "pr-review" ]]; then
+          echo "command must be 'scan', 'check', 'protect', 'review', or 'pr-review'" >&2
           exit 64
+        fi
+
+        if [[ "$CA9_COMMAND" == "pr-review" ]]; then
+          effective_format="${CA9_FORMAT:-markdown}"
+          if [[ "$effective_format" == "sarif" ]]; then
+            effective_format="markdown"
+          fi
+          effective_output="${CA9_OUTPUT:-ca9-review.md}"
+          if [[ "$CA9_COMMENT_PR" == "true" && "$effective_format" != "markdown" ]]; then
+            echo "::error::comment-pr requires markdown format (got '$effective_format')." >&2
+            echo "exit-code=64" >> "$GITHUB_OUTPUT"
+            exit 64
+          fi
+          export CA9_FORMAT="$effective_format"
+          export CA9_OUTPUT="$effective_output"
+          {
+            echo "output-path<<CA9_EOF"
+            printf '%s\n' "$effective_output"
+            echo "CA9_EOF"
+            echo "effective-format=$effective_format"
+          } >> "$GITHUB_OUTPUT"
+
+          base_ref="$CA9_BASE_REF"
+          use_merge_base="false"
+          if [[ -z "$base_ref" && -n "$CA9_GITHUB_BASE_REF" ]]; then
+            base_ref="origin/$CA9_GITHUB_BASE_REF"
+            use_merge_base="true"
+          fi
+          if [[ -z "$base_ref" ]]; then
+            base_ref="HEAD~1"
+          fi
+          if ! git -C "$CA9_REPO" rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null 2>&1; then
+            echo "::error::Base Git ref '$base_ref' is not available locally. Set 'fetch-depth: 0' on actions/checkout (or fetch the base branch before running ca9)." >&2
+            echo "exit-code=2" >> "$GITHUB_OUTPUT"
+            exit 2
+          fi
+
+          cmd=(review --repo "$CA9_REPO" --base-ref "$base_ref")
+          if [[ "$use_merge_base" == "true" ]]; then
+            cmd+=(--merge-base)
+          fi
+          if [[ -n "$CA9_HEAD_REF" ]]; then
+            cmd+=(--head-ref "$CA9_HEAD_REF")
+          fi
+          if [[ -n "$CA9_CONTEXT_LINES" ]]; then
+            cmd+=(--context-lines "$CA9_CONTEXT_LINES")
+          fi
+          if [[ "$CA9_OFFLINE" == "true" ]]; then
+            cmd+=(--offline)
+          fi
+          if [[ -n "$CA9_POLICY" ]]; then
+            cmd+=(--policy "$CA9_POLICY")
+          fi
+          python "$GITHUB_ACTION_PATH/scripts/run_action.py" "${cmd[@]}" -f "$CA9_FORMAT"
+          exit $?
         fi
 
         export CA9_FORMAT="${CA9_FORMAT:-sarif}"
@@ -177,6 +281,9 @@ runs:
           fi
           if [[ "$CA9_SCAN_WORKFLOWS" == "false" ]]; then
             cmd+=(--no-scan-workflows)
+          fi
+          if [[ "$CA9_SCAN_AGENT_CONFIGS" == "false" ]]; then
+            cmd+=(--no-scan-agent-configs)
           fi
         else
           cmd+=(--proof-standard "$CA9_PROOF_STANDARD")
@@ -210,18 +317,22 @@ runs:
             cmd+=(--otel-traces "$CA9_OTEL_TRACES")
           fi
         fi
-        if [[ -n "$CA9_EXTRA_ARGS" ]]; then
-          IFS=$' \t\r' read -r -a extra_args <<< "${CA9_EXTRA_ARGS//$'\n'/ }"
-          cmd+=("${extra_args[@]}")
-        fi
 
         python "$GITHUB_ACTION_PATH/scripts/run_action.py" "${cmd[@]}" -f "$CA9_FORMAT"
 
     - name: Upload SARIF
-      if: inputs.command != 'review' && inputs.upload-sarif == 'true' && (inputs.format == '' || inputs.format == 'sarif') && steps.ca9.outputs.report-written == 'true'
+      if: inputs.command != 'review' && inputs.command != 'pr-review' && inputs.upload-sarif == 'true' && (inputs.format == '' || inputs.format == 'sarif') && steps.ca9.outputs.report-written == 'true'
       uses: github/codeql-action/upload-sarif@33d7b85da1a04171e211befe2c739303b9a4c066 # v4.39.3
       with:
         sarif_file: ${{ inputs.output || 'ca9.sarif' }}
+
+    - name: Post sticky PR review comment
+      if: (inputs.command == 'pr-review' || inputs.command == 'review') && inputs.comment-pr == 'true' && steps.ca9.outputs.report-written == 'true' && (steps.ca9.outputs.effective-format == 'markdown' || inputs.format == 'markdown')
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+        CA9_OUTPUT_PATH: ${{ steps.ca9.outputs.output-path || inputs.output || 'ca9-review.md' }}
+      run: python "$GITHUB_ACTION_PATH/scripts/post_pr_comment.py" "$CA9_OUTPUT_PATH"
 
     - name: Enforce ca9 result
       if: inputs.fail-on-findings == 'true' && steps.ca9.outputs.exit-code != '0'

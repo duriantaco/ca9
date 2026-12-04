@@ -4,6 +4,20 @@
 
 - Python **3.10** or later
 
+## Install from PyPI
+
+```bash
+pip install ca9
+```
+
+`ca9` includes the CLI (`click`), PEP 440 parsing (`packaging`), and YAML support (`PyYAML`) out of the box so `ca9 review`, `ca9 protect`, `ca9 guard`, `ca9 vet`, and `ca9 scan` work immediately.
+
+To also install the MCP server (`ca9-mcp`) for Claude Code, Cursor, or other MCP clients:
+
+```bash
+pip install "ca9[mcp]"
+```
+
 ## Install from source
 
 ```bash
@@ -12,20 +26,10 @@ cd ca9
 pip install .
 ```
 
-This installs the core library. The only required runtime dependency is `packaging`, which ca9 uses for PEP 440 version comparison.
-
-## Install with CLI support
-
-The CLI requires [click](https://click.palletsprojects.com/):
-
-```bash
-pip install ".[cli]"
-```
-
 ## Development install
 
 ```bash
-pip install ".[dev]"
+pip install -e ".[dev,mcp]"
 pre-commit install
 ```
 
@@ -35,26 +39,17 @@ Or use the Makefile:
 make dev
 ```
 
-This installs all development dependencies (pytest, ruff, tox, pre-commit, skylos) and sets up pre-commit hooks.
-
 ## Verify installation
 
 ```bash
 ca9 --help
+ca9 feed update
 ```
 
-You should see:
+Core commands include:
 
-```
-Usage: ca9 [OPTIONS] COMMAND [ARGS]...
-
-Options:
-  --version  Show the version and exit.
-  --help     Show this message and exit.
-
-Commands:
-  action-plan   Generate a machine-readable action plan for CI/CD...
-  capabilities  Scan repository for AI capabilities...
-  check         Analyze an SCA report for reachability.
-  scan          Scan repository dependency versions via OSV.dev.
-```
+- `ca9 review main..HEAD` — 4-surface PR supply-chain review (npm + PyPI behavioral diffs, hardening regressions, agent configs, CI publish jobs)
+- `ca9 protect .` — repository, CI publish-job, and AI agent/IDE trust posture audit
+- `ca9 guard check "pip install <pkg>"` / `ca9 setup claude --install` — deterministic coding-agent install & config guardrails
+- `ca9 vet .` / `ca9 run -- npm ci` / `ca9 scripts audit .` — supply-chain vetting, install mediation, and npm v12 script audits
+- `ca9 scan --repo .` / `ca9 check <report.json>` — local Python CVE reachability triage

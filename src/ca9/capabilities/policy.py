@@ -20,20 +20,27 @@ def evaluate_policy(diff_data: dict[str, Any], policy_path: str) -> dict[str, An
 
     validate_policy(policy)
 
-    triggered_rules: list[dict[str, str]] = []
+    triggered_rules: list[dict[str, Any]] = []
+    matched_rules: list[dict[str, Any]] = []
     for rule in policy.get("rules", []):
         if _evaluate_rule(rule, diff_data):
-            triggered_rules.append(
-                {"id": rule["id"], "action": rule["action"], "message": rule["message"]}
-            )
+            matched_rules.append(rule)
+            entry: dict[str, Any] = {
+                "id": rule["id"],
+                "action": rule["action"],
+                "message": rule["message"],
+            }
+            if rule["action"] == "require_approval":
+                entry["approved"] = _check_approval(rule.get("approval", {}))
+            triggered_rules.append(entry)
 
     decision = "pass"
-    for rule in triggered_rules:
+    for rule, entry in zip(matched_rules, triggered_rules, strict=True):
         if rule["action"] == "block":
             decision = "block"
             break
         if rule["action"] == "require_approval":
-            if not _check_approval(rule.get("approval", {})):
+            if not entry.get("approved"):
                 decision = "block"
                 break
         if rule["action"] == "warn" and decision == "pass":
@@ -43,11 +50,15 @@ def evaluate_policy(diff_data: dict[str, Any], policy_path: str) -> dict[str, An
 
 
 def validate_policy(policy: dict[str, Any]) -> None:
+    if not isinstance(policy, dict):
+        raise ValueError("Policy must be a YAML mapping")
     if "version" not in policy:
         raise ValueError("Policy must have a 'version' field")
     if "rules" not in policy or not isinstance(policy["rules"], list):
         raise ValueError("Policy must have a 'rules' list")
     for i, rule in enumerate(policy["rules"]):
+        if not isinstance(rule, dict):
+            raise ValueError(f"Rule {i} must be a mapping")
         _validate_rule(rule, i)
 
 
@@ -114,8 +125,11 @@ def _scope_matches_any(scope: str, patterns: list[str]) -> bool:
 def _scope_matches(scope: str, pattern: str) -> bool:
     if pattern == "/**":
         return True
-    regex = pattern.replace("**", "DOUBLESTAR").replace("*", "[^/]*").replace("DOUBLESTAR", ".*")
-    return re.match(f"^{regex}$", scope) is not None
+    parts = re.split(r"(\*\*|\*)", pattern)
+    regex = "".join(
+        ".*" if part == "**" else "[^/]*" if part == "*" else re.escape(part) for part in parts
+    )
+    return re.fullmatch(regex, scope) is not None
 
 
 def _check_approval(approval_config: dict[str, Any]) -> bool:

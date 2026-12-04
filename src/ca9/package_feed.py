@@ -1000,6 +1000,51 @@ def package_malware_findings(
     return _malware_findings_for(packages, snapshot), warnings
 
 
+def package_suspicious_findings(
+    packages: tuple[Package, ...],
+    policy: PackagePolicy,
+    *,
+    cache_dir: Path | None = None,
+    now: datetime | None = None,
+) -> tuple[list[Finding], list[str]]:
+    """Sentinel early-warning findings for exact package versions in the local feed.
+
+    Returns empty results when malware checks are disabled, the feed is missing or
+    tampered (handled by ``package_malware_findings``), or an installed snapshot
+    predates the optional ``*-suspicious`` datasets.
+    """
+    if not policy.malware.enabled:
+        return [], []
+
+    active_now = now or datetime.now(timezone.utc)
+    status = feed_status(policy=policy, cache_dir=cache_dir, now=active_now)
+    snapshot = status.snapshot
+    if (
+        snapshot is None
+        or status.state == "tampered"
+        or (status.state == "stale" and policy.malware.fail_closed)
+    ):
+        return [], []
+
+    findings: list[Finding] = []
+    seen: set[str] = set()
+    for package in packages:
+        ecosystem = package.ecosystem.lower()
+        if ecosystem not in {"pypi", "npm"} or not package.version:
+            continue
+        dataset = _dataset_name(ecosystem, "suspicious")
+        if dataset not in snapshot.content_hashes:
+            continue
+        if package.key in seen:
+            continue
+        seen.add(package.key)
+        for entry in lookup_suspicious(
+            package.ecosystem, package.name, package.version, snapshot=snapshot
+        ):
+            findings.append(_suspicious_finding(package, snapshot, entry))
+    return findings, []
+
+
 def _stale_malware_feed_warning(snapshot: FeedSnapshot, now: datetime) -> str:
     expired_at = snapshot.effective_expires_at()
     created_at = _parse_time(snapshot.created_at)

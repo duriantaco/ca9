@@ -4,7 +4,7 @@
 
 <h1 align="center">ca9</h1>
 
-<p align="center"><strong>Local, evidence-backed supply-chain defense for open-source packages.</strong></p>
+<p align="center"><strong>Local, zero-SaaS supply-chain PR &amp; coding-agent gate for open-source packages.</strong></p>
 
 <p align="center">
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10%2B-blue.svg" alt="Python 3.10+"></a>
@@ -16,58 +16,30 @@
 
 ---
 
-## What You Get
+## Why ca9
 
-ca9 is the supply-chain engine behind the dependency and install checks in
-[Skylos](https://github.com/duriantaco/skylos). Skylos calls ca9's library API
-(`ca9.api`) to decide whether a package is malicious, too new, confused with an
-internal name, installed from a mutable or untrusted source, or published
-without the provenance its earlier releases had. The ca9 CLI keeps working on
-its own: everything below runs without Skylos.
+CVE scanners (OSV-Scanner, Trivy, Dependabot, pip-audit) say **"0 vulnerabilities"** on zero-day supply-chain attacks (`litellm`, `axios`, `chalk`, `nx`, `@tanstack`, `@subql`, slopsquatted packages, and poisoned `.claude`/`.cursor`/`.vscode` configs). Commercial behavioral platforms require hosted SaaS repo access and per-seat licensing.
 
-ca9 tells you whether your dependency supply chain is safe enough to ship, and
-helps stop unsafe packages before they run.
+**ca9 runs 100% locally or inside your own CI runner — no SaaS, no API keys, no package code execution** — across four real supply-chain trust boundaries:
 
-Use it when you want to:
-
-- **Know what you have:** build a local package inventory from manifests,
-  lockfiles, artifacts, SBOM inputs, and declared dependency evidence.
-- **Know what is risky:** flag malicious packages, vulnerable packages,
-  unreachable/noisy CVEs, untrusted registries, dependency-confusion risk,
-  missing hashes, suspicious artifacts, bad licenses, Git/URL dependencies, and
-  install-script risk.
-- **Know what to do:** get evidence-backed decisions such as block, warn,
-  investigate, suppress, upgrade, remove, pin, rotate credentials, or verify
-  manually.
-- **Prevent risky installs:** enforce package policy in CI or local installs so
-  known malware, untrusted registries, and secret-exposing install scripts can
-  be stopped before package code executes. `ca9 run` supports lockfile-backed
-  `npm ci`, local pip requirements/constraints files, and explicit npm/pip
-  package specs.
-
-The core commands are meant to be plain:
+1. **PR Behavioral Supply-Chain Diff (`ca9 review main..HEAD`)** — Diffs **npm and PyPI** lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `Pipfile.lock`, `requirements*.txt`) by unpacking old and new wheels/tarballs statically (including HTTP byte-range inspection across multi-platform PyPI wheels), flags newly introduced `.pth`/install hooks, disguised native binaries, exfiltration hosts, stager chains, two-stage young deps, provenance drops, and slopsquats, and prints **sanitized unified code diff hunks** — plus hardening regressions, new agent/IDE config risks, and new CI publish-job vulnerabilities.
+2. **Coding-Agent Guardrail (`ca9 guard` + `ca9 setup claude|cursor` + `ca9-mcp`)** — Deterministic `PreToolUse` hook and MCP tools that intercept `pip`, `uv`, `uvx`, `npm`, `npx`, `pnpm`, `yarn`, `bun`, and `.mcp.json`/`.claude` writes *before* execution, blocking hallucinated/slopsquatted names, OSV malware, hourly Sentinel zero-days, brand impersonation, and <24h releases with zero API keys.
+3. **Repo & Agent Trust Posture (`ca9 protect .`)** — Single read-only audit of dependency workflows, local malware + Sentinel early-warning feeds, committed AI agent/IDE/MCP configs (12+ tools), GitHub Actions + GitLab CI credentialed publish jobs, and package-manager install hardening.
+4. **Evidence-Backed Python CVE Reachability & Install Mediation (`ca9 scan`, `ca9 check`, `ca9 vet`, `ca9 run`)** — Local static/dynamic CVE triage (OpenVEX, SARIF, SBOM) and loopback npm/PyPI preflight gateways. Also powers the dependency checks inside [Skylos](https://github.com/duriantaco/skylos) via `ca9.api`.
 
 ```bash
-ca9 vet .
+pip install ca9
+
+# Review a PR across npm/PyPI behavioral diffs, hardening, agent configs, and CI publish jobs
+ca9 review main..HEAD
+
+# Audit a repo before opening it in Claude Code, Cursor, or CI
 ca9 protect .
-ca9 scan --repo .
-ca9 inventory --repo . -f json
-ca9 feed status
-ca9 run -- npm ci
+
+# Install a deterministic PreToolUse supply-chain guardrail for Claude Code or Cursor
+ca9 setup claude --install
+ca9 guard check "pip install claude-helper"
 ```
-
-Runtime preflight uses the same package evidence and policy:
-
-```bash
-ca9 run -- npm ci
-ca9 run -- pip install -r requirements.txt
-ca9 run -- npm install <package>
-ca9 run -- python -m pip install <package>
-```
-
-Skylos answers "is this repo, PR, or code change risky?" and uses ca9 for the
-package part of that answer. ca9 answers "is this package supply chain risky,
-and should this dependency be allowed?", whether Skylos or the ca9 CLI asks.
 
 ## The problem
 
@@ -255,10 +227,6 @@ static observations. Existing observations do not become new alerts merely
 because a package version or source line number changes. Missing artifacts and
 inspection gaps remain explicit; a pass covers only the declared comparison
 scope. See the [dependency review guide](docs/guide/dependency-review.md).
-
-On GitHub, use the Action's `command: review` with a full checkout. It finds
-changed npm lockfiles across the PR and puts new behavior and inspection gaps
-in the job summary. Clean updates get a short result. [Workflow example](docs/integrations/github-action.md#review-dependency-updates-on-pull-requests)
 
 ### Run supply-chain risk checks
 
@@ -790,11 +758,16 @@ Confidence scoring is **verdict-directional** — evidence that supports the ver
 ## CLI reference
 
 ```
+ca9 review [BASE..HEAD]         PR supply-chain diff (npm+PyPI behavioral diffs, hardening, agent configs, CI publish jobs)
+ca9 review --base F --head F    Compare two npm v2/v3 package-lock.json files directly
+ca9 protect [PATH] [OPTIONS]    Repo trust posture (installs, Sentinel/malware feed, agent configs, CI publish jobs, hardening)
+ca9 guard hook [OPTIONS]        Claude Code / Cursor PreToolUse supply-chain guardrail (stdin/stdout JSON)
+ca9 guard check TARGET          Test ca9 guard against an install command or package name
+ca9 setup claude|cursor         Print or install reversible Claude Code / Cursor guardrail hooks
+ca9 teardown claude|cursor      Remove ca9-managed Claude Code / Cursor hooks
 ca9 scan [OPTIONS]              Scan repository dependency versions via OSV.dev
 ca9 check SCA_REPORT [OPTIONS]  Analyze a supported SCA JSON report
 ca9 inventory [PATH] [OPTIONS]  Show normalized package inventory
-ca9 protect [PATH] [OPTIONS]    Report dependency-install protection posture
-ca9 review --base FILE --head FILE  Review npm dependency behavior changes
 ca9 vet [PATH] [OPTIONS]        Run package supply-chain risk checks
 ca9 run [OPTIONS] -- COMMAND    Preflight and run supported package-manager installs
 ca9 scripts audit [DIRECTORY]   Audit dependency install scripts for npm allowlists
@@ -964,7 +937,7 @@ context, but absence of fyn should not break scans or CI gates.
 
 ## MCP server
 
-ca9 ships an MCP server so LLM-powered tools (Claude Code, Cursor, etc.) can run reachability analysis directly.
+ca9 ships an MCP server (`ca9-mcp`) so LLM-powered tools (Claude Code, Cursor, etc.) can vet packages, diff dependency upgrade behavior, audit repo/agent configs, pin MCP servers, and run Python CVE reachability directly.
 
 ```bash
 pip install ca9[mcp]
@@ -985,10 +958,16 @@ Add to your MCP client config:
 Available tools:
 
 | Tool | What it does |
-|------|-------------|
+|------|--------------|
+| `vet_package` | Vet an npm/PyPI package before install (malware, Sentinel, slopsquatting, brand impersonation, release age, provenance) |
+| `review_dependency_upgrade` | Diff old/new npm or PyPI artifacts statically and return behavioral deltas with sanitized code hunks |
+| `review_pr_supply_chain` | Run the 4-surface PR supply-chain diff (deps, hardening regressions, agent configs, CI publish jobs) |
+| `audit_agent_configs` | Scan `.claude`, `.cursor`, `.codex`, `.gemini`, `.vscode`, `.mcp.json`, and other IDE/agent configs |
+| `audit_repo_trust` | Run the full `ca9 protect` repo trust posture audit |
+| `pin_mcp_server` | Parse an MCP server launch command (`npx`/`uvx`/`docker`/etc.) and compute its pinned argv |
 | `check_reachability` | Analyze a supported SCA report, including Grype and OSV-Scanner JSON |
 | `scan_dependencies` | Scan repository dependency versions via OSV.dev |
-| `check_coverage_quality` | Assess how reliable your coverage data is |
+| `check_coverage_quality` | Assess coverage data quality under strict proof semantics |
 | `explain_verdict` | Deep-dive a specific CVE's verdict with full evidence |
 | `generate_vex` | Generate OpenVEX exploitability statements |
 | `generate_remediation_plan` | Generate prioritized remediation actions |
@@ -997,6 +976,7 @@ Available tools:
 | `trace_exploit_path` | Trace paths to vulnerable API call sites |
 | `lookup_threat_intel` | Look up EPSS and CISA KEV data |
 | `enrich_sbom` | Enrich CycloneDX or SPDX SBOM JSON |
+| `ingest_sarif` | Normalize SARIF output into a `ca9.evidence.v1` report |
 
 ## Library usage
 
@@ -1139,16 +1119,16 @@ report["receipt"]["context_lines"]  # 20: this engine supports the options
 
 The text is the package's own. Control, bidi and other invisible characters are
 removed (tabs stay), a CR, U+2028 or U+2029 inside a line is shown as `\r`,
-` ` or ` `, and nothing else is changed. Values that are not integers in
+`\u2028` or `\u2029`, and nothing else is changed. Values that are not integers in
 range are listed in the receipt's `invalid_options` and ignored. When either option is
 passed, the receipt carries `context_lines` with the value applied.
 
 ## Zero heavy dependencies
 
-ca9's core library depends on `packaging` for PEP 440/version normalization and uses the
-Python standard library for TOML parsing on Python 3.11+. On Python 3.10, `tomli` is used
-for lockfile parsing. The `click` package is optional — only needed if you use the CLI.
-This means you can embed ca9 in CI pipelines, security toolchains, or other Python tools
+ca9's core package depends only on `click`, `packaging`, and `PyYAML` (plus `tomli` on
+Python 3.10), using the Python standard library for AST parsing, HTTP, archives, and TOML on
+Python 3.11+. Only the optional MCP server (`pip install "ca9[mcp]"`) adds extra dependencies.
+This means you can embed ca9 in CI pipelines, coding-agent hooks, or other Python tools
 without pulling in a large dependency tree.
 
 ## Limitations
@@ -1173,8 +1153,8 @@ without pulling in a large dependency tree.
   change when you run `ca9 feed update` or call `api.refresh_feed`. Feed availability
   still depends on GitHub hosting/network access.
 - Suspicious-release entries come from a static review of popular packages' new
-  releases and can be wrong; ca9's own `vet`, `protect` and `run` do not act on them
-  yet.
+  releases and can be wrong; `ca9 vet`, `ca9 protect`, `ca9 review`, and `ca9 guard`
+  surface them from the installed feed, while `ca9 run` does not enforce them yet.
 - The feed builder ships malware data and empty releases datasets (kept so older
   clients still load the bundle). Release age comes from registry metadata
   instead, so it needs network access the first time each package is checked.
@@ -1188,11 +1168,11 @@ without pulling in a large dependency tree.
   `*-malware-ranges` datasets (and also as versions when OpenSSF origin metadata
   lists them); withdrawn records are skipped.
 - Artifact heuristics catch common Python and npm malware patterns, but they are
-  static signatures, not sandboxed dynamic malware analysis. Maintainer hijack,
-  typosquatting, Sigstore/SLSA signature verification, PyPI (PEP 740) provenance,
-  yanked metadata, and repository takeover signals still need richer external
-  intelligence. The npm provenance check compares attestation presence across
-  releases; it does not verify the attestation signatures.
+  static signatures, not sandboxed dynamic malware analysis. Full Sigstore/SLSA
+  cryptographic signature verification, yanked-release tracking, and repository takeover
+  signals still need richer external intelligence. npm and PyPI (PEP 740) provenance
+  checks compare attestation and Trusted Publisher continuity across release lines; npm
+  checks attestation presence rather than verifying cryptographic signatures.
 - Python CVE reachability is implemented; npm support is inventory, package-policy,
   artifact, and runtime evidence, not JavaScript reachability analysis.
 

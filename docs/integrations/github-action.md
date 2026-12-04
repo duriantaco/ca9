@@ -1,22 +1,58 @@
 ---
 title: GitHub Action
-description: Review npm dependency updates on pull requests, check install protection, and run Python CVE reachability analysis in GitHub Actions.
+description: Use the ca9 GitHub Action as a zero-SaaS PR supply-chain reviewer (with sticky PR comments), npm lockfile artifact reviewer, repository/agent trust posture gate, or Python CVE reachability scanner.
 ---
 
 # GitHub Action
 
-## Review dependency updates on pull requests
+ca9 includes a composite GitHub Action supporting `pr-review`, `review`, `protect`, `scan`, and `check`.
 
-Use `command: review` to see whether an npm update introduces an install hook,
-changes an executable, or adds other behavior that deserves a closer look. ca9
-compares the lockfiles from the PR head and its common ancestor with the base
-branch. It verifies published tarballs against their lockfile hashes before
-inspecting their contents. Package code is read as data.
+> Always pin third-party actions — including `duriantaco/ca9` — to a full 40-character commit SHA in production workflows. Replace `<CA9_COMMIT_SHA>` below with the release commit SHA you audited.
+
+## 4-Surface PR Supply-Chain Reviewer (`pr-review`, recommended)
+
+Diffs changed npm and PyPI lockfiles (`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`, `Pipfile.lock`, `requirements*.txt`), package-manager install hardening regressions, newly added `.claude`/`.cursor`/`.codex`/`.vscode`/`.mcp.json` risks, and newly added CI publish-job flaws — then posts a single sticky PR comment with sanitized code diff hunks. Works on public and private repos without GitHub Advanced Security.
 
 ```yaml
-name: Dependency update review
+name: ca9 supply-chain PR review
 
-on: pull_request
+on:
+  pull_request:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  pr-review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: duriantaco/ca9@<CA9_COMMIT_SHA>
+        with:
+          command: pr-review
+          comment-pr: "true"
+          fail-on-findings: "true"
+```
+
+When `command: pr-review` runs, `base-ref` defaults to `origin/${{ github.base_ref }}` (with `--merge-base`), `format` defaults to `markdown`, and `output` defaults to `ca9-review.md`. On fork PRs where `GITHUB_TOKEN` is read-only (HTTP 403), the comment step logs a warning and writes the review to the job summary instead of failing the workflow.
+
+## npm Lockfile Artifact Review (`review`)
+
+To review committed npm `package-lock.json` changes strictly against the `pull_request` event's base and head SHAs and append a Markdown summary to the GitHub job summary:
+
+```yaml
+name: ca9 npm lockfile review
+
+on:
+  pull_request:
+
 permissions:
   contents: read
 
@@ -28,36 +64,22 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: duriantaco/ca9@main
-        id: review
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: duriantaco/ca9@<CA9_COMMIT_SHA>
         with:
           command: review
+          format: markdown
+          fail-on-findings: "false"
 ```
 
-The job summary shows new behavior that needs review and any gaps in inspection.
-A PR with no changed `package-lock.json` files gets a one-line result. The full
-report is written to `ca9-review.json` in the workspace. A later step can save
-it with `actions/upload-artifact` using `${{ steps.review.outputs.output-path }}`.
-Set `format: markdown` for a detailed Markdown file or set `output` to choose
-its path. The job summary is available in either format.
+`command: review` requires a `pull_request` event, defaults to `json` (`ca9-review.json`) or `markdown` (`ca9-review.md`), skips SARIF upload, and accepts `--no-scan-artifacts` and `--trusted-registry https://...` via `extra-args`.
 
-The action finds changed npm v2/v3 lockfiles in nested projects. Use `repo`
-to limit it to a checkout subdirectory. When a project first adds a lockfile,
-the report identifies a missing baseline if its manifest already existed.
-The checkout needs both event commits and their common ancestor. A missing
-commit fails the step with instructions for fetching the history.
-
-By default, reviews are advisory. Set `fail-on-findings: "true"` to enforce
-the result after the report is written. The `exit-code` output is `0` for a
-complete pass, `1` for a complete review or a block, and `2` for incomplete
-inspection without a block. To limit the review to lock metadata, use
-`extra-args: --no-scan-artifacts`. Artifact comparisons then remain incomplete.
-To allow a private artifact registry, use `extra-args: --trusted-registry https://registry.example.org`.
-
-## Dependency protection posture
+## Repository & Agent Trust Posture (`protect`)
 
 ```yaml
-name: ca9 dependency posture
+name: ca9 repo trust posture
 
 on:
   pull_request:
@@ -70,32 +92,26 @@ jobs:
   protect:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - uses: duriantaco/ca9@main
+      - uses: duriantaco/ca9@<CA9_COMMIT_SHA>
         with:
           command: protect
           repo: .
           policy: ca9.toml
           scan-workflows: "true"
+          scan-agent-configs: "true"
           format: sarif
           output: ca9-protect.sarif
           upload-sarif: "true"
           fail-on-findings: "true"
 ```
 
-`protect` validates enforceable npm/pip install workflows, reports unsupported
-managers, checks feed and exception hygiene, and combines package-policy and
-local Actions findings. Omit `policy` to use normal policy discovery. Set
-`scan-workflows: "false"` to restrict the report to dependency posture.
-
-Before `protect`, the action installs the hosted malware feed with
-`ca9 feed update --require-attestation`, using the job's `github.token` for
-`gh attestation verify`. The step fails when the bundle's attestation from the
-ca9 feed workflow cannot be verified. Set `update-feed: "false"` to skip it and
-manage the feed yourself.
+Before `protect` or `pr-review` (when `offline` is false), the action installs the hosted malware and Sentinel early-warning feed with `ca9 feed update --require-attestation` using `github.token`. On minimal or self-hosted runners without `gh`, set `require-attestation: "false"` (or `update-feed: "false"` to manage feeds yourself).
 
 ## Direct OSV scan with SARIF upload
 
@@ -115,11 +131,13 @@ jobs:
   reachability:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
-      - uses: duriantaco/ca9@main
+      - uses: duriantaco/ca9@<CA9_COMMIT_SHA>
         with:
           command: scan
           repo: .
@@ -128,11 +146,11 @@ jobs:
           upload-sarif: "true"
 ```
 
-## Existing SCA report
+## Existing SCA report (`check`)
 
 ```yaml
 - run: snyk test --json > snyk.json
-- uses: duriantaco/ca9@main
+- uses: duriantaco/ca9@<CA9_COMMIT_SHA>
   with:
     command: check
     report: snyk.json
@@ -142,55 +160,19 @@ jobs:
     output: ca9.sarif
 ```
 
-The action never runs your test suite unless you set `auto-coverage: "true"`, which lets
-ca9 discover `coverage.json` or generate it by running pytest. That executes repository
-code, so only enable it on trusted refs. Pass a `coverage` file you produced yourself
-instead when you can.
-
-## Strict release gate
-
-By default, completed checks publish their report and record ca9's `exit-code`
-even when they find issues. A missing input, invalid report, or other execution
-error fails the step and skips SARIF upload. The `output-path` output is populated
-only after this run writes a report.
-
-Turn on `fail-on-findings` when you want blocking protection posture, reachable
-findings, or inconclusive scans to block the workflow after upload.
-
-```yaml
-- uses: duriantaco/ca9@main
-  with:
-    command: scan
-    repo: .
-    proof-standard: strict
-    fail-on-findings: "true"
-```
-
-## Accepted risks and new-only gates
-
-```yaml
-- uses: duriantaco/ca9@main
-  with:
-    command: check
-    report: snyk.json
-    repo: .
-    accepted-risks: accepted-risks.toml
-    baseline: ca9-baseline.json
-    new-only: "true"
-    fail-on-findings: "true"
-```
+The action never runs your test suite unless you explicitly set `auto-coverage: "true"`. Only enable it on trusted refs; prefer passing a `coverage.json` produced by your own test step.
 
 ## OpenVEX artifact
 
 ```yaml
-- uses: duriantaco/ca9@main
+- uses: duriantaco/ca9@<CA9_COMMIT_SHA>
   with:
     command: scan
     repo: .
     format: vex
     output: openvex.json
     upload-sarif: "false"
-- uses: actions/upload-artifact@v4
+- uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
   with:
     name: ca9-openvex
     path: openvex.json
