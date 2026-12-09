@@ -8,6 +8,8 @@ from ca9.parsers.base import reported_versions
 
 
 class PipAuditParser:
+    source_name = "pip-audit"
+
     def can_parse(self, data: Any) -> bool:
         if not isinstance(data, dict):
             return False

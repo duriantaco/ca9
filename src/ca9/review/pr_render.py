@@ -10,6 +10,7 @@ from ca9.review.pr_diff import PRReviewReport
 from ca9.review.render import _text
 
 STICKY_COMMENT_MARKER = "<!-- ca9-pr-review -->"
+DECISION_MARKER_PREFIX = "<!-- ca9-decision:"
 
 
 def write_pr_json(report: PRReviewReport) -> str:
@@ -66,6 +67,7 @@ def write_pr_markdown(report: PRReviewReport) -> str:
 
     lines = [
         STICKY_COMMENT_MARKER,
+        f"{DECISION_MARKER_PREFIX}{decision} -->",
         f"## ca9 Supply-Chain PR Review — **{badge}**",
         "",
         (
@@ -215,6 +217,14 @@ def write_pr_markdown(report: PRReviewReport) -> str:
                 "or CI publish-job issues detected within this comparison scope.",
             ]
         )
+
+    footer = "_Local static diff · zero package code executed · no SaaS upload_"
+    if decision != "pass":
+        footer = (
+            "_Local static diff · zero package code executed · no SaaS upload · "
+            "False positive? Configure `[review]` in `ca9.toml` or pass `--exclude`._"
+        )
+    lines.extend(["", "---", footer])
 
     return "\n".join(lines) + "\n"
 

@@ -31,6 +31,11 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 from ca9.analyzers import package_code as pc
+from ca9.analyzers.npm_runtime import (
+    TYPESCRIPT_SUFFIXES,
+    is_typescript_source,
+    manifest_typescript_paths,
+)
 from ca9.artifacts.model import ArtifactFile, ArtifactSnapshot
 from ca9.review import code_context
 from ca9.review.behavior import _normalize_javascript
@@ -586,6 +591,11 @@ _NPM_CODE_RULE_KINDS = {
         "new_import_time_network",
         "reads credentials or dumps the environment next to network or process code",
         "warn",
+    ),
+    "npm-credential-network-flow": (
+        "new_import_time_network",
+        "sends credentials or private key material to a network request",
+        "block",
     ),
     "npm-wallet-network-hijack": (
         "new_import_time_network",
@@ -3423,20 +3433,49 @@ def _changed_file_behaviours(
     changed: set[str],
     result: DiffResult,
 ) -> tuple[list[Behaviour], list[Behaviour]]:
-    """Code rules for files that differ; byte-identical files behave identically."""
+    """Compare changed code and TypeScript files whose runtime reachability changed."""
     old_digests = {before.digest(path) for path in before.entries if path in changed}
+    old_typescript, old_limited = _typescript_reachable(before)
+    new_typescript, new_limited = _typescript_reachable(after)
+    if old_limited or new_limited:
+        result.limitations.append("TypeScript runtime reachability reached the scan limit")
+    activated_typescript = new_typescript - old_typescript
+    paths = sorted(changed | (old_typescript ^ new_typescript))
     old_list: list[Behaviour] = []
     new_list: list[Behaviour] = []
-    for side, target in ((before, old_list), (after, new_list)):
+    for side, target, typescript in (
+        (before, old_list, old_typescript),
+        (after, new_list, new_typescript),
+    ):
         reachable = _js_reachable(side)
-        for path in sorted(changed):
+        for path in paths:
             if path not in side.entries:
                 continue
-            if side is after and after.digest(path) in old_digests:
+            if path.endswith(TYPESCRIPT_SUFFIXES) and path not in typescript:
+                continue
+            if (
+                side is after
+                and path not in activated_typescript
+                and after.digest(path) in old_digests
+            ):
                 continue
             side.cache.check()
-            target.extend(_file_code_behaviours(side, path, path in reachable, result))
+            target.extend(
+                _file_code_behaviours(side, path, path in reachable or path in typescript, result)
+            )
     return old_list, new_list
+
+
+def _typescript_reachable(side: _Side) -> tuple[set[str], bool]:
+    if side.ecosystem != "npm" or not any(is_typescript_source(path) for path in side.entries):
+        return set(), False
+
+    def read(path: str) -> str | None:
+        side.cache.check()
+        return side.text(path)
+
+    install_roots = _npm_install_targets(side, follow_imports=False)
+    return manifest_typescript_paths(set(side.entries), read, additional_roots=set(install_roots))
 
 
 def _code_text(side: _Side, path: str, result: DiffResult) -> str | None:
@@ -3640,6 +3679,20 @@ def _npm_code_behaviours(side: _Side, path: str, text: str, javascript: bool) ->
     if javascript and not path.lower().endswith(_JS_SUFFIXES):
         relative = path + ".js"
     analysis_file = ArtifactFile(relative, entry.file.path, entry.file.size)
+    behaviours = []
+    # This detector needs the original spacing and does not run on normalized text.
+    if javascript and (offset := pc._js_offscreen_loader_offset(text)) is not None:
+        behaviours.append(
+            Behaviour(
+                "new_decode_exec",
+                ("npm-rule", "npm-concealed-module-loader", path),
+                path,
+                text.count("\n", 0, offset) + 1,
+                "",
+                "npm-concealed-module-loader: hides a global module loader after long line padding",
+                "block",
+            )
+        )
     findings = []
     if javascript and len(text) <= _TEXT_LIMIT:
         findings = pc._analyze_file(
@@ -3648,7 +3701,6 @@ def _npm_code_behaviours(side: _Side, path: str, text: str, javascript: bool) ->
     else:
         for chunk in _chunks(text):
             findings.extend(pc._analyze_file(side.snapshot, analysis_file, chunk))
-    behaviours = []
     seen: set[str] = set()
     for finding in findings:
         rule = finding.signal_type
@@ -4075,7 +4127,7 @@ def _js_executed_blob(text: str) -> re.Match[str] | None:
     return None
 
 
-def _npm_install_targets(side: _Side) -> dict[str, str]:
+def _npm_install_targets(side: _Side, *, follow_imports: bool = True) -> dict[str, str]:
     """Files npm runs at install time (path -> language), from lifecycle commands and gyp."""
 
     def build() -> dict[str, str]:
@@ -4098,12 +4150,13 @@ def _npm_install_targets(side: _Side) -> dict[str, str]:
             binding = posixpath.join(directory, "binding.gyp")
             if binding in files and data.get("gypfile") is not False:
                 targets[binding] = "gyp"
-        closure = _js_closure(side, {path for path, kind in targets.items() if kind == "js"})
-        for path in closure:
-            targets.setdefault(path, "js")
+        if follow_imports:
+            closure = _js_closure(side, {path for path, kind in targets.items() if kind == "js"})
+            for path in closure:
+                targets.setdefault(path, "js")
         return targets
 
-    return side.memo("install-targets", build)
+    return side.memo("install-targets" if follow_imports else "install-roots", build)
 
 
 def _command_targets(
@@ -4290,8 +4343,12 @@ def _install_fingerprint(side: _Side, path: str, language: str) -> str:
     if language == "py":
         tree = side.tree(path)
         if tree is not None:
-            shape = _LiteralShape().visit(ast.parse(text))
-            return hashlib.sha256(ast.dump(shape, include_attributes=False).encode()).hexdigest()
+            fresh_tree = pc._parse_python(text)
+            if fresh_tree is not None:
+                shape = _LiteralShape().visit(fresh_tree)
+                return hashlib.sha256(
+                    ast.dump(shape, include_attributes=False).encode()
+                ).hexdigest()
     if language == "js":
         text = _normalize_javascript(text, path, [])
     shape = _LITERAL_RE.sub(_literal_placeholder, " ".join(text.split()))
@@ -4479,6 +4536,9 @@ def _changed_binary_behaviour(before: _Side, after: _Side, level: str) -> list[B
 
 
 def _rule_location(text: str, rule: str) -> tuple[int | None, str]:
+    if rule == "npm-credential-network-flow":
+        flow = pc._find_npm_secret_flow(text)
+        return pc._line_snippet(text, flow.offset) if flow is not None else (None, "")
     patterns = {
         "npm-encoded-execution": (pc._JS_ENCODED_EXEC_RE, pc._JS_SINK_WRAPS_DECODE_RE),
         "npm-obfuscated-require": (pc._JS_OBFUSCATED_REQUIRE_HINT_RE,),

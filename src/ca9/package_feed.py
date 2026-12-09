@@ -610,7 +610,8 @@ def find_malware_matches(
 def _malware_findings_for(packages: Iterable[Package], snapshot: FeedSnapshot) -> list[Finding]:
     findings: list[Finding] = []
     for package in packages:
-        if package.ecosystem.lower() not in {"pypi", "npm"}:
+        ecosystem = package.ecosystem.lower()
+        if package.metadata.get("local_workspace") or ecosystem not in {"pypi", "npm"}:
             continue
         matches = lookup_malware(
             package.ecosystem,
@@ -783,7 +784,11 @@ def package_age_findings(
     findings: list[Finding] = []
     pending: list[Package] = []
     for package in packages:
-        if package.ecosystem.lower() not in {"pypi", "npm"} or not package.version:
+        if (
+            package.metadata.get("local_workspace")
+            or package.ecosystem.lower() not in {"pypi", "npm"}
+            or not package.version
+        ):
             continue
         if _is_age_excluded(package, policy.package_age.exclusions):
             continue
@@ -1030,7 +1035,11 @@ def package_suspicious_findings(
     seen: set[str] = set()
     for package in packages:
         ecosystem = package.ecosystem.lower()
-        if ecosystem not in {"pypi", "npm"} or not package.version:
+        if (
+            package.metadata.get("local_workspace")
+            or ecosystem not in {"pypi", "npm"}
+            or not package.version
+        ):
             continue
         dataset = _dataset_name(ecosystem, "suspicious")
         if dataset not in snapshot.content_hashes:

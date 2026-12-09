@@ -6,6 +6,7 @@ import zipfile
 from datetime import datetime, timezone
 
 from click.testing import CliRunner
+from scripts import build_feed
 from scripts.build_feed import (
     build_bundle_from_records,
     is_malicious,
@@ -133,6 +134,96 @@ def test_build_bundle_roundtrips_through_feed_engine(tmp_path):
     assert lookup_malware("npm", "evil-pkg", "9.9.9", cache_dir=cache_dir)
     assert lookup_malware("pypi", "bad-lib", "1.0.1", cache_dir=cache_dir)
     assert lookup_malware("npm", "safe-pkg", "1.0.0", cache_dir=cache_dir) == ()
+
+
+def test_feed_build_matches_only_registry_confirmed_compromised_versions(tmp_path, monkeypatch):
+    # The upstream vulnerability record covers the whole interval. Even if it
+    # gains a malware marker, the feed should use PyPI's confirmed artifact list.
+    upstream = {
+        "id": "PYSEC-2024-154",
+        "database_specific": {"malicious": True},
+        "affected": [
+            {
+                "package": {"ecosystem": "PyPI", "name": "ultralytics"},
+                "versions": ["8.3.41", "8.3.42", "8.3.43", "8.3.44", "8.3.45", "8.3.46"],
+                "ranges": [
+                    {
+                        "type": "ECOSYSTEM",
+                        "events": [{"introduced": "8.3.41"}, {"fixed": "8.3.47"}],
+                    }
+                ],
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        build_feed,
+        "fetch_osv_export",
+        lambda ecosystem, **_: NPM_RECORDS if ecosystem == "npm" else [upstream, *PYPI_RECORDS],
+    )
+
+    bundle_path = tmp_path / "latest.json"
+    bundle_path.write_text(json.dumps(build_feed.build_bundle()))
+    cache_dir = tmp_path / "cache" / "feed"
+
+    from ca9.package_feed import update_feed_from_source
+
+    update_feed_from_source(str(bundle_path), cache_dir=cache_dir)
+
+    for version in ("8.3.41", "8.3.42", "8.3.45", "8.3.46"):
+        assert [
+            entry["id"]
+            for entry in lookup_malware("pypi", "ultralytics", version, cache_dir=cache_dir)
+        ] == ["PYSEC-2024-154"]
+    for version in ("8.3.40", "8.3.43", "8.3.44", "8.3.47"):
+        assert lookup_malware("pypi", "ultralytics", version, cache_dir=cache_dir) == ()
+    assert lookup_malware("npm", "left-pad", "1.3.0", cache_dir=cache_dir)
+    assert lookup_malware("pypi", "bad-lib", "1.0.1", cache_dir=cache_dir)
+
+
+def test_feed_build_adds_exact_mastra_versions_and_preserves_upstream(tmp_path, monkeypatch):
+    upstream = [
+        {
+            "id": advisory_id,
+            "affected": [{"package": {"ecosystem": "npm", "name": name}, "versions": [version]}],
+        }
+        for name, version, advisory_id in (
+            ("@mastra/core", "1.42.1", "MAL-2026-6011"),
+            ("easy-day-js", "1.11.22", "MAL-2026-5979"),
+        )
+    ]
+    monkeypatch.setattr(
+        build_feed,
+        "fetch_osv_export",
+        lambda ecosystem, **_: [*upstream, *NPM_RECORDS] if ecosystem == "npm" else PYPI_RECORDS,
+    )
+    bundle = build_feed.build_bundle()
+    bundle_path = tmp_path / "latest.json"
+    bundle_path.write_text(json.dumps(bundle))
+    cache_dir = tmp_path / "cache" / "feed"
+
+    from ca9.package_feed import update_feed_from_source
+
+    update_feed_from_source(str(bundle_path), cache_dir=cache_dir)
+    for name, version, advisory_id in (
+        ("@mastra/google-drive", "0.1.1", "XRAY-1005017"),
+        ("create-mastra", "1.13.1", "XRAY-1005095"),
+        ("@mastra/core", "1.42.1", "MAL-2026-6011"),
+        ("easy-day-js", "1.11.22", "MAL-2026-5979"),
+        ("left-pad", "1.3.0", "MAL-2025-1"),
+    ):
+        assert [
+            entry["id"] for entry in lookup_malware("npm", name, version, cache_dir=cache_dir)
+        ] == [advisory_id]
+    for name, version in (
+        ("@mastra/google-drive", "0.1.0"),
+        ("@mastra/google-drive", "0.1.2"),
+        ("@mastra/core", "1.42.2"),
+        ("create-mastra", "1.13.2"),
+        ("@mastra/unlisted", "0.1.1"),
+        ("easy-day-js", "1.11.21"),
+        ("dayjs", "1.11.22"),
+    ):
+        assert lookup_malware("npm", name, version, cache_dir=cache_dir) == ()
 
 
 def test_build_releases_dataset_records_covers_since():

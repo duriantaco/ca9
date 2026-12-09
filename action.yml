@@ -40,11 +40,21 @@ inputs:
     required: false
     default: "false"
   comment-pr:
-    description: Post or update a sticky PR comment with the Markdown review report (requires pull-requests write permission).
+    description: Post or update a sticky PR comment with the Markdown review report (requires pull-requests write permission). Respects comment-on to stay silent on clean PRs by default.
     required: false
     default: "false"
+  comment-on:
+    description: >-
+      When to create a PR comment if comment-pr is true: 'findings' (default; stay silent on clean PASS PRs and resolve any prior ca9 comment once fixed), 'block' (comment only on blocking findings), or 'always' (comment on every PR including clean passes).
+    required: false
+    default: findings
   policy:
     description: Package policy TOML path for command protect or pr-review.
+    required: false
+    default: ""
+  ignore-paths:
+    description: >-
+      Comma- or newline-separated globs of non-production dependency manifest/lockfile paths to skip in command pr-review (e.g. examples/**, demos/**).
     required: false
     default: ""
   scan-workflows:
@@ -180,6 +190,7 @@ runs:
         CA9_OFFLINE: ${{ inputs.offline }}
         CA9_COMMENT_PR: ${{ inputs.comment-pr }}
         CA9_POLICY: ${{ inputs.policy }}
+        CA9_IGNORE_PATHS: ${{ inputs.ignore-paths }}
         CA9_SCAN_WORKFLOWS: ${{ inputs.scan-workflows }}
         CA9_SCAN_AGENT_CONFIGS: ${{ inputs.scan-agent-configs }}
         CA9_COVERAGE: ${{ inputs.coverage }}
@@ -258,6 +269,18 @@ runs:
           if [[ -n "$CA9_POLICY" ]]; then
             cmd+=(--policy "$CA9_POLICY")
           fi
+          if [[ -n "$CA9_IGNORE_PATHS" ]]; then
+            while IFS= read -r raw_ignore_line; do
+              IFS=',' read -ra raw_ignore_parts <<< "$raw_ignore_line"
+              for raw_ignore in "${raw_ignore_parts[@]}"; do
+                trimmed_ignore="${raw_ignore#"${raw_ignore%%[![:space:]]*}"}"
+                trimmed_ignore="${trimmed_ignore%"${trimmed_ignore##*[![:space:]]}"}"
+                if [[ -n "$trimmed_ignore" ]]; then
+                  cmd+=(--exclude "$trimmed_ignore")
+                fi
+              done
+            done <<< "$CA9_IGNORE_PATHS"
+          fi
           python "$GITHUB_ACTION_PATH/scripts/run_action.py" "${cmd[@]}" -f "$CA9_FORMAT"
           exit $?
         fi
@@ -332,6 +355,9 @@ runs:
       env:
         GITHUB_TOKEN: ${{ github.token }}
         CA9_OUTPUT_PATH: ${{ steps.ca9.outputs.output-path || inputs.output || 'ca9-review.md' }}
+        CA9_COMMENT_ON: ${{ inputs.comment-on }}
+        CA9_EXIT_CODE: ${{ steps.ca9.outputs.exit-code }}
+        CA9_SKIP_STEP_SUMMARY: ${{ inputs.command == 'review' && 'true' || 'false' }}
       run: python "$GITHUB_ACTION_PATH/scripts/post_pr_comment.py" "$CA9_OUTPUT_PATH"
 
     - name: Enforce ca9 result

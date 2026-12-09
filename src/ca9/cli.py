@@ -13,6 +13,7 @@ except ImportError:
     sys.exit(1)
 
 from ca9 import __version__
+from ca9.artifacts.fetch import DEFAULT_MAX_EXTRACTED_FILES
 from ca9.config import find_config, load_config
 from ca9.coverage_provider import resolve_coverage
 from ca9.engine import analyze
@@ -1403,6 +1404,17 @@ def protect_cmd(
     help="Download/unpack package artifacts and run static malicious-package heuristics.",
 )
 @click.option(
+    "--pnpm-registry",
+    help="Trusted HTTPS registry to look up pnpm artifacts with a hash and no archive URL.",
+)
+@click.option(
+    "--max-pnpm-resolutions",
+    type=click.IntRange(min=0),
+    default=100,
+    show_default=True,
+    help="Maximum distinct pnpm artifact pins to look up from --pnpm-registry.",
+)
+@click.option(
     "--scan-workflows",
     is_flag=True,
     default=False,
@@ -1420,6 +1432,13 @@ def protect_cmd(
     default=100,
     show_default=True,
     help="Maximum artifact download size for --scan-artifacts.",
+)
+@click.option(
+    "--max-artifact-entries",
+    type=click.IntRange(1, 20_000),
+    default=DEFAULT_MAX_EXTRACTED_FILES,
+    show_default=True,
+    help="Maximum entries, including directories, to unpack per artifact.",
 )
 @click.option(
     "--local-artifact-root",
@@ -1446,7 +1465,7 @@ def protect_cmd(
     "--offline",
     is_flag=True,
     default=False,
-    help="Use cached OSV data for --malware-query; cannot scan publisher changes.",
+    help="Use cached OSV data, skip pnpm registry lookups, and disable publisher scans.",
 )
 @click.option(
     "--refresh-cache",
@@ -1474,9 +1493,12 @@ def vet_cmd(
     malware_query: bool,
     scan_publisher_changes: bool,
     scan_artifacts: bool,
+    pnpm_registry: str | None,
+    max_pnpm_resolutions: int,
     scan_workflows: bool,
     allow_unhashed_downloads: bool,
     max_artifact_mb: int,
+    max_artifact_entries: int,
     local_artifact_roots: tuple[Path, ...],
     denied_licenses: tuple[str, ...],
     require_known_license: bool,
@@ -1574,7 +1596,11 @@ def vet_cmd(
         packages_by_ecosystem: dict[str, list[tuple[str, str]]] = {}
         for package in inventory.packages:
             ecosystem = package.ecosystem.lower()
-            if ecosystem not in {"pypi", "npm"} or not package.version:
+            if (
+                package.metadata.get("local_workspace")
+                or ecosystem not in {"pypi", "npm"}
+                or not package.version
+            ):
                 continue
             packages_by_ecosystem.setdefault(ecosystem, []).append((package.name, package.version))
 
@@ -1598,6 +1624,7 @@ def vet_cmd(
     artifact_warnings = [*policy_warnings, *feed_warnings, *publisher_warnings]
     artifact_scans = 0
     skipped_artifacts = 0
+    artifact_coverage: dict[str, dict[str, Any]] = {}
     workflow_findings = []
     artifact_scan_requested = scan_artifacts or bool(denied_licenses) or require_known_license
     if artifact_scan_requested:
@@ -1612,14 +1639,19 @@ def vet_cmd(
             ArtifactScanConfig(
                 allow_unhashed_downloads=allow_unhashed_downloads,
                 max_artifact_bytes=max_artifact_mb * 1024 * 1024,
+                max_extracted_files=max_artifact_entries,
                 allowed_local_roots=(
                     Path(repo_path).resolve(),
                     *(root.resolve() for root in local_artifact_roots),
                 ),
                 trusted_indexes=(*trusted_indexes, *package_policy.registries.allow),
+                denied_indexes=package_policy.registries.deny,
                 private_indexes=private_indexes,
                 resolve_pypi_artifacts=True,
                 internal_package_patterns=internal_package_patterns,
+                pnpm_registry=pnpm_registry,
+                max_pnpm_resolutions=max_pnpm_resolutions,
+                pnpm_resolution_offline=offline,
             ),
         )
         artifact_findings = [*artifact_result.findings]
@@ -1638,6 +1670,8 @@ def vet_cmd(
         ]
         artifact_scans = artifact_result.scanned_artifacts
         skipped_artifacts = artifact_result.skipped_artifacts
+        if artifact_result.pnpm_artifacts:
+            artifact_coverage["pnpm"] = artifact_result.pnpm_artifacts
 
     if scan_workflows:
         from ca9.analyzers.github_actions import analyze_github_actions_workflows
@@ -1669,6 +1703,7 @@ def vet_cmd(
         extra_warnings=artifact_warnings,
         artifact_scans=artifact_scans,
         skipped_artifacts=skipped_artifacts,
+        artifact_coverage=artifact_coverage,
     )
 
     if output_format == "json":
@@ -2067,6 +2102,8 @@ def check(
 
     vulnerabilities = parser.parse(data)
 
+    source_name = getattr(parser, "source_name", None)
+
     if not vulnerabilities:
         if output_format == "table":
             message = "No vulnerabilities found in the report.\n"
@@ -2081,6 +2118,7 @@ def check(
                 repo_path=str(repo_path),
                 coverage_path=str(coverage_path) if coverage_path else None,
                 proof_standard=proof_standard,
+                input_source=source_name,
             )
             _output_report(
                 empty_report,
@@ -2102,6 +2140,7 @@ def check(
         threat_intel=threat_intel,
         otel_traces_path=otel_traces_path,
     )
+    report.input_source = source_name
 
     if runtime_ctx_path:
         from ca9.runtime_context import apply_runtime_context, load_runtime_context
@@ -2368,6 +2407,7 @@ def scan(
         if coverage.complete:
             click.echo("No known vulnerabilities found in scanned packages.", err=True)
 
+    report.input_source = "osv"
     report.scan_coverage = coverage
     scan_warnings = list(inventory.warnings)
     if not coverage.complete:

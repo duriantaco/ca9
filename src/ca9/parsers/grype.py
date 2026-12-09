@@ -240,6 +240,8 @@ def _reference_values(match: dict, vulnerability: dict) -> tuple[str, ...]:
 
 
 class GrypeParser:
+    source_name = "grype"
+
     def can_parse(self, data: Any) -> bool:
         return (
             isinstance(data, dict)

@@ -47,9 +47,10 @@ outside the proof.
 The npm package compromise cases are partial because ca9 parses `package-lock.json`
 inventory (and `ca9 review` also diffs `pnpm-lock.yaml`, `yarn.lock`, `uv.lock`, `poetry.lock`,
 `Pipfile.lock`, and `requirements*.txt`), classifies feed/OSV malicious advisories, verifies
-npm SRI tarballs, and statically inspects npm lifecycle/install-time malware patterns. `ca9 inventory`
-and `ca9 vet` do not yet build full transitive graphs for `pnpm-lock.yaml` or `yarn.lock`, and
-artifact inspection remains static rather than dynamic sandbox execution.
+npm SRI tarballs, and statically inspects npm lifecycle/install-time malware patterns.
+`ca9 inventory` and `ca9 vet` build transitive graphs for pnpm v9, including the optional
+package-manager document. Yarn graph coverage is limited to version comparisons in
+`ca9 review`. Artifact inspection uses static analysis.
 
 The Actions/OIDC compromise case now exercises the GitHub Actions workflow scanner for
 `pull_request_target`, OIDC token scope, broad write permissions, mutable action refs,

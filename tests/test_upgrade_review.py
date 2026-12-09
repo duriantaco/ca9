@@ -351,6 +351,23 @@ def test_npm_install_hook_git_dependency_and_agent_files(registry):
     ]
 
 
+def test_npm_upgrade_preserves_spacing_for_concealed_loader(registry):
+    visible = "const heading = 'Example'; globalThis['moduleLoader'] = require;\n"
+    padded = visible.replace("; ", ";" + " " * 600, 1)
+    registry.npm("sample", "1.0.0", {"index.js": visible})
+    registry.npm("sample", "1.0.1", {"index.js": "const extra = 1;\n" + padded})
+    registry.npm("sample", "1.0.2", {"index.js": "const extra = 2;\n" + padded})
+
+    newly_concealed, _receipt = _one("npm", "sample", "1.0.0", "1.0.1")
+    unchanged_concealed, _receipt = _one("npm", "sample", "1.0.1", "1.0.2")
+
+    assert _kinds(newly_concealed, "block") == ["new_decode_exec"]
+    finding = newly_concealed["block"][0]
+    assert (finding["path"], finding["line"]) == ("index.js", 2)
+    assert "npm-concealed-module-loader" in finding["detail"]
+    assert unchanged_concealed["block"] == []
+
+
 def test_npm_publisher_and_capability_warnings_and_obfuscation_block(registry):
     trusted = {"name": "GitHub Actions", "trustedPublisher": {"id": "github"}}
     registry.npm("sample", "1.0.0", {"index.js": "module.exports = 1;\n"}, user=trusted)

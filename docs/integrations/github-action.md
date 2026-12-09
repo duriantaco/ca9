@@ -38,10 +38,22 @@ jobs:
         with:
           command: pr-review
           comment-pr: "true"
+          comment-on: findings   # default: stay silent on clean PRs; auto-resolve once fixed
+          ignore-paths: "examples/**, demos/**"  # optional: skip non-production sample manifests
           fail-on-findings: "true"
 ```
 
-When `command: pr-review` runs, `base-ref` defaults to `origin/${{ github.base_ref }}` (with `--merge-base`), `format` defaults to `markdown`, and `output` defaults to `ca9-review.md`. On fork PRs where `GITHUB_TOKEN` is read-only (HTTP 403), the comment step logs a warning and writes the review to the job summary instead of failing the workflow.
+When `command: pr-review` runs, `base-ref` defaults to `origin/${{ github.base_ref }}` (with `--merge-base`), `format` defaults to `markdown`, and `output` defaults to `ca9-review.md`.
+
+### Quiet PR commenting (`comment-on`)
+
+To avoid bot spam on routine PRs, `comment-pr: "true"` defaults to `comment-on: findings`:
+
+- **`findings` (default):** Clean `PASS` PRs get **zero PR comments** (the summary is written to the GitHub Actions job summary instead). When findings or incomplete evidence exist, ca9 posts a single sticky comment with diff hunks; once a follow-up push resolves all findings, ca9 updates that sticky comment to a compact `PASS (resolved)` notice.
+- **`block`:** Ultra-quiet shadow rollout — only comments when a blocking finding occurs.
+- **`always`:** Always posts or updates a sticky comment, including clean passes.
+
+On fork PRs where `GITHUB_TOKEN` is read-only (HTTP 403), the comment step logs a warning and writes the review to the job summary instead of failing the workflow.
 
 ## npm Lockfile Artifact Review (`review`)
 

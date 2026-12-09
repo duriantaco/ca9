@@ -33,6 +33,105 @@ _SEVERITY_RANKS = {
 }
 
 
+_SOURCE_LABELS = {
+    "snyk": "Snyk",
+    "dependabot": "Dependabot",
+    "trivy": "Trivy",
+    "grype": "Grype",
+    "osv-scanner": "OSV-Scanner",
+    "pip-audit": "pip-audit",
+    "osv": "OSV",
+}
+
+_EVIDENCE_GAP_LABELS = {
+    "non_python_ecosystem": "non-Python package (reachability currently evaluates Python/PyPI)",
+    "version_scope_conflict": "conflicting version metadata in advisory",
+    "incomplete_source_parse": "unreadable or unparseable Python source file",
+    "unproven_import_name": (
+        "guessed import name (run inside project venv for installed package metadata)"
+    ),
+    "indirect_use_signal": "possible non-import use (CLI, plugin, or config string)",
+    "strict_test_non_execution": (
+        "unobserved in supplied tests (strict mode treats test non-execution as inconclusive)"
+    ),
+    "missing_coverage": "imported without coverage measurement (pass --coverage coverage.json)",
+    "incomplete_dependency_graph": "incomplete dependency graph or declared-only dependency",
+    "other": "insufficient evidence",
+}
+
+
+def _source_label(source: str | None) -> str:
+    if not source:
+        return "SCA"
+    return _SOURCE_LABELS.get(source.lower(), source)
+
+
+def classify_inconclusive_gap(result) -> str:
+    """Classify why an INCONCLUSIVE verdict lacked proof to suppress."""
+    eco = (result.vulnerability.ecosystem or "").lower()
+    if eco not in ("", "pypi", "python") and "reachability was not evaluated" in result.reason:
+        return "non_python_ecosystem"
+
+    ev = result.evidence
+    if ev is not None:
+        if ev.version_scope_conflict:
+            return "version_scope_conflict"
+        if ev.source_imports_complete is False:
+            return "incomplete_source_parse"
+        if ev.unproven_import_mappings:
+            return "unproven_import_name"
+        if ev.indirect_use_signals:
+            return "indirect_use_signal"
+        if (
+            result.original_verdict == Verdict.UNREACHABLE_DYNAMIC
+            or (ev.coverage_seen is False and ev.coverage_scope == "reported")
+            or ev.api_call_sites_covered is False
+        ):
+            return "strict_test_non_execution"
+        if ev.package_imported and (
+            ev.coverage_seen is None
+            or ev.coverage_scope
+            in ("unavailable", "not_reported", "no_statements", "partial", "excluded")
+        ):
+            return "missing_coverage"
+        if (
+            ev.dependency_graph_unresolved
+            or not ev.dependency_graph_available
+            or ev.declared_direct_dependency
+        ):
+            return "incomplete_dependency_graph"
+
+    if result.original_verdict == Verdict.UNREACHABLE_DYNAMIC:
+        return "strict_test_non_execution"
+    return "other"
+
+
+def build_triage_funnel(report: Report) -> dict:
+    """Summarize raw input alerts vs proven verdicts and explicit evidence gaps."""
+    unreachable_static = sum(1 for r in report.results if r.verdict == Verdict.UNREACHABLE_STATIC)
+    unreachable_dynamic = sum(1 for r in report.results if r.verdict == Verdict.UNREACHABLE_DYNAMIC)
+    gaps: dict[str, int] = {}
+    for r in report.results:
+        if r.verdict == Verdict.INCONCLUSIVE:
+            key = classify_inconclusive_gap(r)
+            gaps[key] = gaps.get(key, 0) + 1
+    ordered_gaps = dict(sorted(gaps.items(), key=lambda item: (-item[1], item[0])))
+    suppressed_pct = round(report.unreachable_count / report.total * 100) if report.total > 0 else 0
+    return {
+        "input_source": report.input_source,
+        "input_alerts": report.total + report.ignored_count,
+        "active_alerts": report.total,
+        "reachable": report.reachable_count,
+        "unreachable": report.unreachable_count,
+        "unreachable_static": unreachable_static,
+        "unreachable_dynamic": unreachable_dynamic,
+        "inconclusive": report.inconclusive_count,
+        "policy_ignored": report.ignored_count,
+        "suppressed_pct": suppressed_pct,
+        "evidence_gaps": ordered_gaps,
+    }
+
+
 def _evidence_to_dict(evidence) -> dict | None:
     if evidence is None:
         return None
@@ -184,8 +283,11 @@ def _ignored_result_to_dict(ignored) -> dict:
 
 
 def report_to_dict(report: Report) -> dict:
+    funnel = build_triage_funnel(report) if (report.total > 0 or report.ignored_count > 0) else None
     return {
         **({"scan_coverage": report.scan_coverage.to_dict()} if report.scan_coverage else {}),
+        **({"input_source": report.input_source} if report.input_source else {}),
+        **({"triage_funnel": funnel} if funnel else {}),
         "repo_path": report.repo_path,
         "coverage_path": report.coverage_path,
         "proof_standard": report.proof_standard,
@@ -227,10 +329,16 @@ def _markdown_cell(value: object) -> str:
 
 
 def write_markdown(report: Report, output: Path | TextIO | None = None) -> str:
+    funnel = build_triage_funnel(report) if (report.total > 0 or report.ignored_count > 0) else None
     lines = [
         "# ca9 Reachability Report",
         "",
         f"- Repository: `{report.repo_path}`",
+        *(
+            [f"- Input source: `{_source_label(report.input_source)}`"]
+            if report.input_source
+            else []
+        ),
         f"- Coverage: `{report.coverage_path}`" if report.coverage_path else "- Coverage: none",
         f"- Proof standard: `{report.proof_standard}`",
         (
@@ -238,10 +346,45 @@ def write_markdown(report: Report, output: Path | TextIO | None = None) -> str:
             f"{report.unreachable_count} unreachable, {report.inconclusive_count} inconclusive"
         ),
         f"- Ignored by policy: {report.ignored_count}",
-        "",
-        "| CVE | Package | Version | Severity | Verdict | Confidence | Reason |",
-        "|---|---|---|---|---|---:|---|",
     ]
+    if funnel and report.input_source:
+        lines.extend(
+            [
+                "",
+                f"## Triage Funnel ({_source_label(report.input_source)} -> ca9 `{report.proof_standard}`)",
+                "",
+                "| Stage | Count | Notes |",
+                "|---|---:|---|",
+                f"| Input alerts | {funnel['input_alerts']} | Raw alerts from {_source_label(report.input_source)} |",
+                f"| Fix now (reachable) | {funnel['reachable']} | Evidence confirms vulnerable code is reachable |",
+                (
+                    f"| Suppressed (unreachable) | {funnel['unreachable']} | "
+                    f"{funnel['suppressed_pct']}% of active alerts proven unreachable "
+                    f"({funnel['unreachable_static']} static, {funnel['unreachable_dynamic']} dynamic) |"
+                ),
+                f"| Needs review (inconclusive) | {funnel['inconclusive']} | Held back because proof is incomplete |",
+                *(
+                    [
+                        f"| Ignored by policy | {funnel['policy_ignored']} | Suppressed by accepted-risk or baseline policy |"
+                    ]
+                    if funnel["policy_ignored"]
+                    else []
+                ),
+            ]
+        )
+    if funnel and funnel["evidence_gaps"]:
+        lines.extend(["", "## Evidence Gaps (Why Inconclusive)", ""])
+        for gap_key, count in funnel["evidence_gaps"].items():
+            label = _EVIDENCE_GAP_LABELS.get(gap_key, gap_key)
+            lines.append(f"- **{count}x** {label}")
+
+    lines.extend(
+        [
+            "",
+            "| CVE | Package | Version | Severity | Verdict | Confidence | Reason |",
+            "|---|---|---|---|---|---:|---|",
+        ]
+    )
 
     for result in report.results:
         vuln = result.vulnerability
@@ -347,6 +490,20 @@ def write_html(report: Report, output: Path | TextIO | None = None) -> str:
   </table>
 """
 
+    funnel = build_triage_funnel(report) if (report.total > 0 or report.ignored_count > 0) else None
+    source_html = (
+        f"<p><strong>Input source:</strong> <code>{html.escape(_source_label(report.input_source))}</code></p>"
+        if report.input_source
+        else ""
+    )
+    gaps_html = ""
+    if funnel and funnel["evidence_gaps"]:
+        gap_items = "\n".join(
+            f"<li><strong>{count}x</strong> {html.escape(_EVIDENCE_GAP_LABELS.get(gap_key, gap_key))}</li>"
+            for gap_key, count in funnel["evidence_gaps"].items()
+        )
+        gaps_html = f"<h2>Evidence Gaps (Why Inconclusive)</h2>\n<ul>\n{gap_items}\n</ul>"
+
     warning_html = ""
     if report.warnings:
         warning_items = "\n".join(f"<li>{html.escape(w)}</li>" for w in report.warnings)
@@ -369,10 +526,12 @@ def write_html(report: Report, output: Path | TextIO | None = None) -> str:
 <body>
   <h1>ca9 Reachability Report</h1>
   <p><strong>Repository:</strong> <code>{html.escape(report.repo_path)}</code></p>
+  {source_html}
   <p><strong>Coverage:</strong> {html.escape(report.coverage_path or "none")}</p>
   <p><strong>Proof standard:</strong> <code>{html.escape(report.proof_standard)}</code></p>
   <p><strong>Summary:</strong> {report.total} total, {report.reachable_count} reachable, {report.unreachable_count} unreachable, {report.inconclusive_count} inconclusive.</p>
   <p><strong>Ignored by policy:</strong> {report.ignored_count}</p>
+  {gaps_html}
   <table>
     <thead>
       <tr><th>CVE</th><th>Package</th><th>Version</th><th>Severity</th><th>Verdict</th><th>Confidence</th><th>Reason</th></tr>
@@ -533,6 +692,32 @@ def write_table(
                     f"ignored by {ignored.policy}: {ignored.reason}"
                 )
     lines.append(f"Proof: {report.proof_standard}")
+
+    funnel = build_triage_funnel(report) if (report.total > 0 or report.ignored_count > 0) else None
+    if funnel and report.input_source:
+        src = _source_label(report.input_source)
+        lines.append("")
+        lines.append(f"Triage funnel ({src} -> ca9 {report.proof_standard}):")
+        lines.append(f"  Input alerts:   {funnel['input_alerts']}")
+        lines.append(f"  Fix now:        {funnel['reachable']}  (reachable)")
+        lines.append(
+            f"  Suppressed:     {funnel['unreachable']}  "
+            f"({funnel['suppressed_pct']}% — provably unreachable)"
+        )
+        lines.append(
+            f"  Needs review:   {funnel['inconclusive']}  "
+            "(inconclusive — refused to guess without proof)"
+        )
+        if funnel["policy_ignored"]:
+            lines.append(f"  Policy ignored: {funnel['policy_ignored']}")
+
+    if funnel and funnel["evidence_gaps"]:
+        lines.append("")
+        lines.append("Why ca9 did not suppress inconclusive findings:")
+        for gap_key, count in funnel["evidence_gaps"].items():
+            label = _EVIDENCE_GAP_LABELS.get(gap_key, gap_key)
+            lines.append(f"  - {count}x {label}")
+
     if report.warnings:
         lines.append("")
         for warning in report.warnings:

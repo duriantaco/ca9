@@ -33,6 +33,7 @@ POLICY_SECTIONS = {
     "malware",
     "install_scripts",
     "ci",
+    "review",
     "exceptions",
 }
 
@@ -72,6 +73,13 @@ class InstallScriptsPolicy:
 class CIPolicy:
     strip_secret_env_for_installs: bool = True
     block_unpinned_exec_tools: bool = True
+
+
+@dataclass(frozen=True)
+class ReviewPolicy:
+    ignore_paths: tuple[str, ...] = ()
+    internal_packages: tuple[str, ...] = ()
+    private_registries: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,7 @@ class PackagePolicy:
     malware: MalwarePolicy = MalwarePolicy()
     install_scripts: InstallScriptsPolicy = InstallScriptsPolicy()
     ci: CIPolicy = CIPolicy()
+    review: ReviewPolicy = ReviewPolicy()
     exceptions: tuple[PolicyException, ...] = ()
     sources: tuple[str, ...] = ()
     tighten_only_sources: tuple[str, ...] = ()
@@ -330,6 +339,17 @@ def tighten_package_policy(
                 [_exception_summary(item) for item in base.exceptions],
             )
 
+    review = base.review
+    for field_name in ("ignore_paths", "internal_packages", "private_registries"):
+        if present("review", field_name):
+            base_vals = getattr(review, field_name)
+            req_vals = getattr(requested.review, field_name)
+            kept = tuple(item for item in req_vals if item in base_vals)
+            added = [item for item in req_vals if item not in kept]
+            if added:
+                ignore(f"review.{field_name}", added, list(base_vals))
+            review = replace(review, **{field_name: kept})
+
     tightened = replace(
         base,
         mode=mode,
@@ -338,6 +358,7 @@ def tighten_package_policy(
         malware=tighten_bools("malware", base.malware),
         install_scripts=tighten_bools("install_scripts", base.install_scripts),
         ci=tighten_bools("ci", base.ci),
+        review=review,
     )
     validate_effective_policy(tightened)
     return tightened, tuple(ignored)
@@ -606,6 +627,7 @@ def _policy_from_raw(raw: dict[str, Any]) -> PackagePolicy:
         raw.get("install_scripts") if isinstance(raw.get("install_scripts"), dict) else {}
     )
     ci = raw.get("ci") if isinstance(raw.get("ci"), dict) else {}
+    review = raw.get("review") if isinstance(raw.get("review"), dict) else {}
     exceptions = raw.get("exceptions") if isinstance(raw.get("exceptions"), list) else []
 
     policy = PackagePolicy(
@@ -635,6 +657,11 @@ def _policy_from_raw(raw: dict[str, Any]) -> PackagePolicy:
         ci=CIPolicy(
             strip_secret_env_for_installs=_bool_value(ci, "strip_secret_env_for_installs", True),
             block_unpinned_exec_tools=_bool_value(ci, "block_unpinned_exec_tools", True),
+        ),
+        review=ReviewPolicy(
+            ignore_paths=_string_tuple(review, "ignore_paths", ()),
+            internal_packages=_string_tuple(review, "internal_packages", ()),
+            private_registries=_string_tuple(review, "private_registries", ()),
         ),
         exceptions=tuple(_policy_exception_from_raw(item) for item in exceptions),
     )
@@ -823,6 +850,9 @@ def _section_type_errors(path: Path, section: str, values: dict[str, Any]) -> li
         "install_scripts.block_when_secrets_present": bool,
         "ci.strip_secret_env_for_installs": bool,
         "ci.block_unpinned_exec_tools": bool,
+        "review.ignore_paths": list,
+        "review.internal_packages": list,
+        "review.private_registries": list,
     }
     errors: list[str] = []
     for key, value in values.items():

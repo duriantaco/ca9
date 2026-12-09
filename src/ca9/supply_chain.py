@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from typing import Any
 
 from ca9.analyzers.supply_chain import (
     SupplyChainPolicy,
@@ -21,6 +22,7 @@ class SupplyChainReport:
     warnings: tuple[str, ...] = ()
     artifact_scans: int = 0
     skipped_artifacts: int = 0
+    artifact_coverage: dict[str, dict[str, Any]] | None = None
 
     @property
     def blocking_count(self) -> int:
@@ -46,7 +48,7 @@ class SupplyChainReport:
         }
 
     def to_dict(self) -> dict:
-        return {
+        report = {
             "schema_version": "ca9.vet.v1",
             "repo_path": self.inventory.repo_path,
             "summary": self.summary(),
@@ -61,6 +63,9 @@ class SupplyChainReport:
             "decisions": [decision.to_dict() for decision in self.decisions],
             "warnings": list(self.warnings),
         }
+        if self.artifact_coverage:
+            report["artifact_coverage"] = self.artifact_coverage
+        return report
 
 
 def build_supply_chain_report(
@@ -72,6 +77,7 @@ def build_supply_chain_report(
     extra_warnings: list[str] | None = None,
     artifact_scans: int = 0,
     skipped_artifacts: int = 0,
+    artifact_coverage: dict[str, dict[str, Any]] | None = None,
 ) -> SupplyChainReport:
     local_findings = analyze_supply_chain(inventory, policy=policy)
     malware_findings = findings_from_malware_advisories(malware_advisories or [])
@@ -86,6 +92,7 @@ def build_supply_chain_report(
         warnings=tuple([*inventory.warnings, *(extra_warnings or [])]),
         artifact_scans=artifact_scans,
         skipped_artifacts=skipped_artifacts,
+        artifact_coverage=artifact_coverage,
     )
 
 
@@ -103,6 +110,8 @@ def supply_chain_report_to_table(report: SupplyChainReport) -> str:
         ),
         f"Artifact scans: {summary['artifact_scans']} | Skipped artifacts: {summary['skipped_artifacts']}",
     ]
+    if report.artifact_coverage and (pnpm := report.artifact_coverage.get("pnpm")):
+        lines.append(f"pnpm archive coverage {pnpm['scanned']}/{pnpm['candidates']} inspected")
 
     if report.warnings:
         lines.append("")

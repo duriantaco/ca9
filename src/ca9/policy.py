@@ -200,4 +200,5 @@ def apply_policy(
         warnings=warnings,
         ignored_results=ignored,
         scan_coverage=report.scan_coverage,
+        input_source=report.input_source,
     )

@@ -5,6 +5,7 @@ import subprocess
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from click.testing import CliRunner
 
 from ca9.cli import main
@@ -373,6 +374,148 @@ def test_git_pr_review_cli_end_to_end(tmp_path: Path):
     assert any(f["signal_type"] == "agent_base_url_override" for f in wt.agent_config_findings)
 
 
+_VALID_NPM_LOCK = '{"packages": {"node_modules/chalk": {"version": "5.3.0"}}}\n'
+
+
+@pytest.mark.parametrize(
+    ("base_lock", "head_lock", "decision"),
+    [
+        pytest.param("{packages: {}}\n", "{packages: []}\n", "incomplete", id="both-malformed"),
+        pytest.param("{packages: {}}\n", _VALID_NPM_LOCK, "incomplete", id="base-malformed"),
+        pytest.param(_VALID_NPM_LOCK, "{packages: []}\n", "incomplete", id="head-malformed"),
+        pytest.param("{packages: {}}\n", "{packages: {}}\n", "pass", id="unchanged-malformed"),
+    ],
+)
+def test_git_pr_review_reports_changed_malformed_lockfile(
+    tmp_path: Path, base_lock: str, head_lock: str, decision: str
+):
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+    lockfile = tmp_path / "package-lock.json"
+    lockfile.write_text(base_lock)
+    _git(tmp_path, "add", "package-lock.json")
+    _git(tmp_path, "commit", "-m", "base")
+
+    lockfile.write_text(head_lock)
+    (tmp_path / "README.md").write_text("Project docs\n")
+    _git(tmp_path, "add", "package-lock.json", "README.md")
+    _git(tmp_path, "commit", "-m", "head")
+
+    report = review_git_diff(tmp_path, base_ref="HEAD^", head_ref="HEAD", offline=True)
+
+    assert report.decision == decision
+    assert not report.dependency_pairs
+    if decision == "incomplete":
+        assert report.exit_code == 2
+        assert not report.complete
+        assert any(
+            "package-lock.json" in issue and "invalid JSON" in issue for issue in report.issues
+        )
+    else:
+        assert report.complete
+        assert not report.issues
+
+
+def test_git_pr_review_reports_lockfile_with_oversized_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr("ca9.review.pr_diff.MAX_MATERIALIZED_FILE_BYTES", len(_VALID_NPM_LOCK))
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+    lockfile = tmp_path / "package-lock.json"
+    lockfile.write_text(
+        json.dumps({"packages": {"node_modules/chalk": {"version": "5.2.0"}}}, indent=2)
+    )
+    _git(tmp_path, "add", "package-lock.json")
+    _git(tmp_path, "commit", "-m", "base")
+
+    lockfile.write_text(_VALID_NPM_LOCK)
+    _git(tmp_path, "add", "package-lock.json")
+    _git(tmp_path, "commit", "-m", "head")
+    report = review_git_diff(tmp_path, base_ref="HEAD^", head_ref="HEAD", offline=True)
+
+    assert report.decision == "incomplete"
+    assert report.exit_code == 2
+    assert not report.complete
+    assert not report.dependency_pairs
+    assert any("package-lock.json exceeds size cap" in issue for issue in report.issues)
+
+
+@pytest.mark.parametrize(
+    "head_ref", [pytest.param("HEAD", id="commit"), pytest.param(None, id="worktree")]
+)
+def test_git_pr_review_reports_broken_lockfile_symlink(tmp_path: Path, head_ref: str | None):
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+    lockfile = tmp_path / "package-lock.json"
+    lockfile.write_text(_VALID_NPM_LOCK)
+    _git(tmp_path, "add", "package-lock.json")
+    _git(tmp_path, "commit", "-m", "base")
+    base_ref = _git(tmp_path, "rev-parse", "HEAD").strip()
+
+    lockfile.unlink()
+    lockfile.symlink_to("missing-lockfile.json")
+    if head_ref is not None:
+        _git(tmp_path, "add", "package-lock.json")
+        _git(tmp_path, "commit", "-m", "head")
+
+    report = review_git_diff(tmp_path, base_ref=base_ref, head_ref=head_ref, offline=True)
+
+    assert report.decision == "incomplete"
+    assert report.exit_code == 2
+    assert not report.complete
+    assert not report.dependency_pairs
+    assert any("package-lock.json" in issue and "symlink" in issue for issue in report.issues)
+
+
+def test_git_pr_review_detects_upgrade_in_multi_document_pnpm_lockfile(tmp_path: Path):
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "dev@example.com")
+    _git(tmp_path, "config", "user.name", "Dev")
+    lockfile = tmp_path / "pnpm-lock.yaml"
+    base_lock = """\
+---
+lockfileVersion: '9.0'
+packages:
+  debug@4.4.0:
+    resolution: {integrity: sha512-debug}
+snapshots:
+  debug@4.4.0: {}
+---
+lockfileVersion: '9.0'
+packages:
+  minimatch@11.0.8:
+    resolution: {integrity: sha512-before}
+snapshots:
+  minimatch@11.0.8: {}
+"""
+    lockfile.write_text(base_lock)
+    _git(tmp_path, "add", "pnpm-lock.yaml")
+    _git(tmp_path, "commit", "-m", "base")
+
+    lockfile.write_text(
+        base_lock.replace("11.0.8", "11.0.10").replace("sha512-before", "sha512-after")
+    )
+    _git(tmp_path, "add", "pnpm-lock.yaml")
+    _git(tmp_path, "commit", "-m", "upgrade minimatch")
+
+    report = review_git_diff(tmp_path, base_ref="HEAD^", head_ref="HEAD", offline=True)
+
+    assert report.decision == "incomplete"
+    assert report.upgrade_receipt["skipped"] == [{"reason": "offline", "count": 1}]
+    (pair,) = report.dependency_pairs
+    assert (pair["name"], pair["old"], pair["new"], pair["lockfile"]) == (
+        "minimatch",
+        "11.0.8",
+        "11.0.10",
+        "pnpm-lock.yaml",
+    )
+    assert pair["integrity"] == "sha512-after"
+
+
 def test_lock_diff_qa_regressions_monorepo_nested_pnpm_yarn_workspaces_uv_wheels():
     # 1. pnpm unscoped underscore pkg + v6 _ peer suffix + reject URL keys cleanly
     pnpm, _ = parse_dependency_file(
@@ -543,6 +686,208 @@ def test_pr_review_follows_in_repo_directory_symlinks(tmp_path: Path):
     report = review_git_diff(repo, base_ref="HEAD~1", head_ref="HEAD", offline=True)
     assert report.decision == "block"
     assert any(f["signal_type"] == "agent_base_url_override" for f in report.agent_config_findings)
+
+
+def test_pr_review_skips_test_fixture_manifests_but_scans_real_test_requirements(tmp_path: Path):
+    repo = tmp_path / "fixture-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+    (repo / "README.md").write_text("base\n")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "base")
+
+    # Inert test fixtures should NOT be treated as project dependencies
+    fixture_dir = repo / "tests" / "fixtures" / "sample_repo"
+    fixture_dir.mkdir(parents=True)
+    (fixture_dir / "requirements.txt").write_text("some-unused-package==1.0.0\n")
+    testdata_dir = repo / "testdata" / "npm"
+    testdata_dir.mkdir(parents=True)
+    (testdata_dir / "package-lock.json").write_text(
+        json.dumps(
+            {
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"dependencies": {"fake-pkg": "1.0.0"}},
+                    "node_modules/fake-pkg": {"version": "1.0.0"},
+                },
+            }
+        )
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "add test fixtures")
+
+    fixture_report = review_git_diff(repo, base_ref="HEAD~1", head_ref="HEAD", offline=True)
+    assert fixture_report.decision == "pass"
+    assert fixture_report.summary()["dependency_changes"] == 0
+
+    # Real tests/requirements.txt MUST still be scanned
+    (repo / "tests" / "requirements.txt").write_text("pytest==8.3.0\n")
+    _git(repo, "add", "tests/requirements.txt")
+    _git(repo, "commit", "-m", "add real test requirements")
+
+    real_report = review_git_diff(repo, base_ref="HEAD~1", head_ref="HEAD", offline=True)
+    assert real_report.summary()["dependency_changes"] == 1
+
+
+def test_python_package_ast_parsing_suppresses_legacy_syntax_warnings():
+    import warnings
+
+    from ca9.analyzers.package_code import _parse_python
+    from ca9.review.behavior import _observation_evidence
+
+    legacy_source = "PATTERN = '\\o\\d\\s'\n"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        tree = _parse_python(legacy_source)
+        ev = _observation_evidence(legacy_source, "python-import-time", ".py")
+
+    assert tree is not None
+    assert "PATTERN" in ev
+    assert not [w for w in caught if issubclass(w.category, SyntaxWarning)]
+
+
+def test_pr_review_plain_requirements_missing_package_reviews_while_explicit_public_blocks(
+    tmp_path: Path, monkeypatch
+):
+    from ca9 import api
+
+    monkeypatch.setattr(
+        api,
+        "package_history",
+        lambda eco, name, cache_dir=None: {
+            "status": "missing",
+            "reason": f"{name} not found on public registry",
+        },
+    )
+    monkeypatch.setattr(
+        api,
+        "review_upgrades",
+        lambda pairs, options=None: {
+            "results": [
+                {
+                    "ecosystem": p["ecosystem"],
+                    "name": p["name"],
+                    "old": p.get("old"),
+                    "new": p["new"],
+                    "status": "reviewed",
+                    "block": [],
+                    "warn": [],
+                }
+                for p in pairs
+            ],
+            "receipt": {"complete": True},
+        },
+    )
+    monkeypatch.setattr(api, "feed_status", lambda feed_dir=None: {"state": "missing"})
+
+    # Plain requirements.txt (no --index-url): missing on public PyPI -> REVIEW (not hard BLOCK)
+    base_plain = tmp_path / "base_plain"
+    head_plain = tmp_path / "head_plain"
+    base_plain.mkdir()
+    head_plain.mkdir()
+    (head_plain / "requirements.txt").write_text("acme-internal==1.0.0\n")
+
+    plain_report = review_repo_trees(base_plain, head_plain, offline=False)
+    assert plain_report.decision == "review"
+    assert len(plain_report.package_histories) == 1
+    assert plain_report.package_histories[0]["unverified_registry"] is True
+    assert "PIP_EXTRA_INDEX_URL" in plain_report.package_histories[0]["reason"]
+
+    # Explicit public --index-url in requirements.txt: missing on public PyPI -> hard BLOCK
+    base_pub = tmp_path / "base_pub"
+    head_pub = tmp_path / "head_pub"
+    base_pub.mkdir()
+    head_pub.mkdir()
+    (head_pub / "requirements.txt").write_text(
+        "--index-url https://pypi.org/simple\nhallucinated-pkg==1.0.0\n"
+    )
+
+    pub_report = review_repo_trees(base_pub, head_pub, offline=False)
+    assert pub_report.decision == "block"
+    assert not pub_report.package_histories[0].get("unverified_registry")
+
+
+def test_pr_review_exclude_flag_and_base_ref_policy_cannot_be_self_weakened(tmp_path: Path):
+    repo = tmp_path / "policy-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+    (repo / "README.md").write_text("base\n")
+    (repo / "ca9.toml").write_text('[review]\nignore_paths = ["examples/**"]\n')
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "base with policy")
+
+    # Adding a dependency file under ignored examples/** -> PASS when --policy ca9.toml is passed
+    (repo / "examples" / "demo").mkdir(parents=True)
+    (repo / "examples" / "demo" / "requirements.txt").write_text("fake-example-pkg==1.0.0\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "add example requirements")
+
+    res_ignored = CliRunner().invoke(
+        main,
+        [
+            "review",
+            "HEAD~1..HEAD",
+            "--repo",
+            str(repo),
+            "--policy",
+            str(repo / "ca9.toml"),
+            "--offline",
+            "-f",
+            "json",
+        ],
+    )
+    assert res_ignored.exit_code == 0, res_ignored.output
+    data = json.loads(res_ignored.output)
+    assert data["decision"] == "pass"
+    assert data["summary"]["dependency_changes"] == 0
+    assert data["scope"]["ignore_paths"] == ["examples/**"]
+
+    # PR tries to widen ca9.toml ignore_paths to hide a real root requirements.txt change!
+    # Because policy is read from base_ref, the PR's self-weakening edit MUST be ignored.
+    (repo / "ca9.toml").write_text('[review]\nignore_paths = ["**"]\n')
+    (repo / "requirements.txt").write_text("requests==2.32.3\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "sneaky pr widens ignore_paths")
+
+    res_sneaky = CliRunner().invoke(
+        main,
+        [
+            "review",
+            "HEAD~1..HEAD",
+            "--repo",
+            str(repo),
+            "--policy",
+            str(repo / "ca9.toml"),
+            "--offline",
+            "-f",
+            "json",
+        ],
+    )
+    sneaky_data = json.loads(res_sneaky.output)
+    assert sneaky_data["summary"]["dependency_changes"] == 1
+    assert sneaky_data["scope"]["ignore_paths"] == ["examples/**"]
+
+    # Direct --exclude CLI flag works without a policy file
+    res_cli_excl = CliRunner().invoke(
+        main,
+        [
+            "review",
+            "HEAD~1..HEAD",
+            "--repo",
+            str(repo),
+            "--exclude",
+            "requirements.txt",
+            "--offline",
+            "-f",
+            "json",
+        ],
+    )
+    assert res_cli_excl.exit_code == 0, res_cli_excl.output
+    assert json.loads(res_cli_excl.output)["summary"]["dependency_changes"] == 0
 
 
 def _git(repo: Path, *args: str) -> str:

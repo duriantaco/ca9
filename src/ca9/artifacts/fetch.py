@@ -7,18 +7,22 @@ import hashlib
 import http.client
 import ipaddress
 import os
+import posixpath
 import re
 import socket
 import stat
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections import Counter
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ca9.artifacts.model import ArtifactSnapshot
@@ -48,6 +52,9 @@ DEFAULT_MAX_ARTIFACT_BYTES = 100 * 1024 * 1024
 DEFAULT_MAX_EXTRACTED_BYTES = 250 * 1024 * 1024
 DEFAULT_MAX_EXTRACTED_FILES = 5000
 DEFAULT_REQUEST_TIMEOUT = 30.0
+DEFAULT_MAX_PNPM_RESOLUTIONS = 100
+_PNPM_RESOLUTION_TIMEOUT = 300.0
+_PNPM_RESOLUTION_WORKERS = 8
 _READ_CHUNK = 64 * 1024
 _MAX_RANGES_PER_REQUEST = 100
 _MULTIPART_PART_OVERHEAD = 1024
@@ -85,6 +92,10 @@ class ArtifactScanConfig:
     each, at most ``max_pypi_resolutions``; names matching
     ``internal_package_patterns`` are never looked up. An unhashed local file is
     copied afresh on every run because a cached copy cannot be checked against it.
+
+    ``pnpm_registry`` is the explicit source for pnpm pins without archive URLs.
+    This registry and its tarballs must pass the artifact URL policy. Lookups are
+    bounded by ``max_pnpm_resolutions`` and disabled by ``pnpm_resolution_offline``.
     """
 
     cache_dir: Path = DEFAULT_ARTIFACT_CACHE_DIR
@@ -108,6 +119,10 @@ class ArtifactScanConfig:
     internal_package_patterns: tuple[str, ...] = ()
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT
     deadline: float | None = None
+    pnpm_registry: str | None = None
+    max_pnpm_resolutions: int = DEFAULT_MAX_PNPM_RESOLUTIONS
+    pnpm_resolution_offline: bool = False
+    denied_indexes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -117,6 +132,7 @@ class ArtifactCollectionResult:
     warnings: tuple[str, ...] = ()
     scanned_artifacts: int = 0
     skipped_artifacts: int = 0
+    pnpm_artifacts: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass
@@ -167,12 +183,20 @@ def collect_artifact_snapshots(
     state = _CollectionState()
     resolutions = 0
     unresolved: dict[str, int] = {}
+    pnpm_pins: list[tuple[Package, Artifact]] = []
 
     for package in inventory.packages:
         for artifact in package.artifacts:
             if artifact.kind not in {"wheel", "sdist", "npm-tarball"}:
                 continue
-            _collect_one(package, artifact, active_config, state)
+            if (
+                artifact.kind == "npm-tarball"
+                and not artifact.url
+                and "pnpm_lock_key" in package.metadata
+            ):
+                pnpm_pins.append((package, artifact))
+            else:
+                _collect_one(package, artifact, active_config, state)
         if not active_config.resolve_pypi_artifacts:
             continue
         eligible, reason = is_pypi_resolution_candidate(
@@ -199,13 +223,221 @@ def collect_artifact_snapshots(
             f"{count} PyPI package(s) were not resolved for artifact scanning: {reason}"
         )
 
+    pnpm_artifacts = _collect_pnpm_artifacts(pnpm_pins, active_config, state) if pnpm_pins else {}
     return ArtifactCollectionResult(
         snapshots=tuple(state.snapshots),
         findings=tuple(state.findings),
         warnings=tuple(state.warnings),
         scanned_artifacts=state.scanned_artifacts,
         skipped_artifacts=state.skipped_artifacts,
+        pnpm_artifacts=pnpm_artifacts,
     )
+
+
+def _collect_pnpm_artifacts(
+    pins: list[tuple[Package, Artifact]], config: ArtifactScanConfig, state: _CollectionState
+) -> dict[str, object]:
+    """Resolve distinct lockfile pins in direct-dependency order, using one registry."""
+    registry, guarded, registry_skip = _pnpm_source(config)
+    unique: dict[tuple[str, str | None, str | None], tuple[Package, Artifact]] = {}
+    for package, artifact in pins:
+        reason = registry_skip or _pnpm_pin_skip(package, artifact, config)
+        key = (package.key, artifact.hash, reason)
+        prior = unique.get(key)
+        if prior is None or (
+            package.dependency_kind == "direct" and prior[0].dependency_kind != "direct"
+        ):
+            unique[key] = (package, artifact)
+
+    skipped: Counter[str] = Counter()
+    pending: list[tuple[Package, Artifact]] = []
+    for (_, _, reason), request in unique.items():
+        if reason is None:
+            pending.append(request)
+        else:
+            skipped[reason] += 1
+    pending.sort(
+        key=lambda pin: (pin[0].dependency_kind != "direct", pin[0].key, pin[1].hash or "")
+    )
+    limit = max(config.max_pnpm_resolutions, 0)
+    if len(pending) > limit:
+        skipped["resolution_limit_reached"] += len(pending) - limit
+        pending = pending[:limit]
+
+    scanned = 0
+    if pending:
+        locks = {artifact.hash: threading.Lock() for _, artifact in pending}
+
+        def collect(pin: tuple[Package, Artifact]) -> tuple[_CollectionState, str | None]:
+            # Identical content shares the cache, even across different npm identities.
+            package, artifact = pin
+            with locks[artifact.hash]:
+                return _collect_pnpm_release(package, artifact, registry, guarded)
+
+        with ThreadPoolExecutor(max_workers=_PNPM_RESOLUTION_WORKERS) as pool:
+            for result, reason in pool.map(collect, pending):
+                scanned += result.scanned_artifacts
+                state.snapshots.extend(result.snapshots)
+                state.findings.extend(result.findings)
+                state.warnings.extend(result.warnings)
+                if reason is not None:
+                    skipped[reason] += 1
+
+    skip_count = sum(skipped.values())
+    state.scanned_artifacts += scanned
+    state.skipped_artifacts += skip_count
+    for reason, count in sorted(skipped.items()):
+        detail = reason.replace("_", " ")
+        if reason == "registry_not_selected":
+            detail = "choose a trusted registry with --pnpm-registry to resolve these pins"
+        state.warnings.append(f"{count} pnpm artifact(s) skipped: {detail}")
+    return {
+        "candidates": len(unique),
+        "scanned": scanned,
+        "skipped": skip_count,
+        "duplicate_occurrences": len(pins) - len(unique),
+        "skip_reasons": dict(sorted(skipped.items())),
+    }
+
+
+def _pnpm_source(config: ArtifactScanConfig) -> tuple[str, ArtifactScanConfig, str | None]:
+    from ca9.analyzers.supply_chain import registry_matches
+
+    if not config.pnpm_registry:
+        return "", config, "registry_not_selected"
+    if config.pnpm_resolution_offline:
+        return "", config, "offline"
+
+    registry = config.pnpm_registry.rstrip("/")
+    endpoint = _endpoint(registry)
+    base_policy = _URLPolicy.from_config(config)
+    try:
+        denied_indexes = tuple(_pnpm_policy_url(index) for index in config.denied_indexes)
+        denied = registry_matches(_pnpm_policy_url(registry), denied_indexes)
+    except ValueError:
+        return "", config, "untrusted_registry"
+    if denied:
+        return "", config, "denied_registry"
+
+    def same_registry(url: str) -> bool:
+        # A trusted mirror may serve tarballs on another path on the same origin.
+        # Keep the configured registry and its package names out of other origins.
+        try:
+            parsed = urllib.parse.urlsplit(url)
+            return (
+                parsed.scheme == "https"
+                and endpoint is not None
+                and _endpoint(url) == endpoint
+                and parsed.port != 0
+                and parsed.username is None
+                and not parsed.query
+                and not parsed.fragment
+                and not registry_matches(_pnpm_policy_url(url), denied_indexes)
+                and base_policy(url)
+            )
+        except ValueError:
+            return False
+
+    if not same_registry(registry):
+        return "", config, "untrusted_registry"
+    deadline = time.monotonic() + _PNPM_RESOLUTION_TIMEOUT
+    if config.deadline is not None:
+        deadline = min(deadline, config.deadline)
+    return registry, replace(config, url_validator=same_registry, deadline=deadline), None
+
+
+def _pnpm_policy_url(url: str) -> str:
+    """Normalize URLs for policy comparison without changing what is requested."""
+    candidate = url if "://" in url else f"https://{url}"
+    endpoint = _endpoint(candidate)
+    if endpoint is None:
+        return url
+    parsed = urllib.parse.urlsplit(candidate)
+    host, port = endpoint
+    authority = f"[{host}]" if ":" in host else host
+    if port != 443:
+        authority = f"{authority}:{port}"
+    decoded = urllib.parse.unquote(parsed.path).replace("\\", "/")
+    path = posixpath.normpath(f"/{decoded.lstrip('/')}")
+    return urllib.parse.urlunsplit((parsed.scheme, authority, path, "", ""))
+
+
+def _pnpm_pin_skip(package: Package, artifact: Artifact, config: ArtifactScanConfig) -> str | None:
+    from ca9.analyzers.supply_chain import internal_pattern_for
+
+    metadata = package.metadata
+    if metadata.get("pnpm_registry_revision") not in (None, "0"):
+        return "unsupported_registry_revision"
+    if metadata.get("pnpm_integrity_target", "tgz") != "tgz":
+        return "unsupported_integrity_target"
+    if metadata.get("pnpm_tarball_declared"):
+        return "explicit_tarball_unavailable"
+    if metadata.get("pnpm_other_source_declared"):
+        return "explicit_archive_source_unavailable"
+    if (
+        package.ecosystem.lower() != "npm"
+        or metadata.get("local_workspace")
+        or metadata.get("source_kind") != "registry"
+        or not package.version
+    ):
+        return "source_not_registry"
+    if internal_pattern_for(package.name, config.internal_package_patterns):
+        return "internal_package"
+    if not _valid_pnpm_integrity(artifact.hash or ""):
+        return "missing_or_unsupported_integrity"
+    return None
+
+
+def _valid_pnpm_integrity(integrity: str) -> bool:
+    """Check that the digests the byte verifier will accept are strong npm SRI pins."""
+    selected = _strongest_hash_candidates(integrity)
+    if not selected:
+        return False
+    for algorithm, encoded, encoding in selected:
+        if encoding != "base64" or algorithm not in {"sha256", "sha384", "sha512"}:
+            return False
+        try:
+            digest = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            return False
+        if (
+            len(digest) != hashlib.new(algorithm).digest_size
+            or base64.b64encode(digest).decode("ascii") != encoded
+        ):
+            return False
+    return True
+
+
+def _collect_pnpm_release(
+    package: Package, pin: Artifact, registry: str, config: ArtifactScanConfig
+) -> tuple[_CollectionState, str | None]:
+    from ca9.artifacts.releases import ReleaseUnavailable, npm_release
+
+    state = _CollectionState()
+    if config.deadline is not None and time.monotonic() >= config.deadline:
+        return state, "resolution_deadline_reached"
+    try:
+        release = npm_release(
+            package.name, package.version or "", registry, config, normalize_registry=False
+        )
+    except ReleaseUnavailable:
+        return state, "release_unavailable"
+    except _UntrustedArtifactURL:
+        return state, "registry_url_blocked"
+    except TransferTimeout:
+        return state, "registry_lookup_timeout"
+    except (OSError, ValueError, http.client.HTTPException):
+        return state, "registry_lookup_failed"
+
+    # Check the disclosed URL before it can appear in artifact findings. The same
+    # constrained policy also applies to every download redirect.
+    if config.url_validator is None or not config.url_validator(release.url):
+        return state, "tarball_url_blocked"
+    artifact = replace(pin, url=release.url, source=registry)
+    _collect_one(package, artifact, config, state)
+    if state.scanned_artifacts:
+        return state, None
+    return state, state.findings[-1].signal_type if state.findings else "artifact_not_scanned"
 
 
 def _collect_pypi_release(

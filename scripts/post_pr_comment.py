@@ -12,9 +12,22 @@ from pathlib import Path
 from typing import Any
 
 STICKY_MARKER = "<!-- ca9-pr-review -->"
+VALID_COMMENT_ON = ("findings", "block", "always")
 MAX_COMMENT_CHARS = 64_000
 MAX_COMMENT_PAGES = 10
 _FENCE_RE = re.compile(r"^(`{3,})")
+_DECISION_MARKER_RE = re.compile(
+    r"^\s*<!--\s*ca9-decision:(pass|review|block|incomplete)\s*-->\s*$",
+    re.IGNORECASE,
+)
+_PR_HEADING_RE = re.compile(
+    r"^\s*##\s+ca9 Supply-Chain PR Review\s+[—-]\s+\*\*(PASS|REVIEW|BLOCK|INCOMPLETE)\*\*\s*$",
+    re.IGNORECASE,
+)
+_NPM_HEADING_RE = re.compile(
+    r"^\s*npm dependency review\s+[—-]\s+\*\*(pass|review|block|incomplete)\*\*",
+    re.IGNORECASE,
+)
 
 
 def _github_request(
@@ -125,6 +138,70 @@ def _resolve_actor_login(api_url: str, token: str, request_fn) -> str | None:
     return "github-actions[bot]"
 
 
+def extract_decision(body: str, *, exit_code: str | None = None) -> str | None:
+    """Extract the review decision strictly from trusted header lines (never body snippets)."""
+    header_lines = [line for line in body.splitlines()[:8] if line.strip()][:5]
+    for line in header_lines:
+        match = _DECISION_MARKER_RE.match(line)
+        if match:
+            return match.group(1).lower()
+    for line in header_lines:
+        match = _PR_HEADING_RE.match(line) or _NPM_HEADING_RE.match(line)
+        if match:
+            return match.group(1).lower()
+        if line.strip() == "No npm package-lock.json changes to review.":
+            return "pass"
+    if exit_code is not None and str(exit_code).strip() == "0":
+        return "pass"
+    return None
+
+
+def _strip_leading_markers(body: str) -> str:
+    lines = body.splitlines()
+    idx = 0
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped or stripped == STICKY_MARKER or _DECISION_MARKER_RE.match(stripped):
+            idx += 1
+            continue
+        break
+    return "\n".join(lines[idx:]).strip()
+
+
+def build_resolved_comment_body(body: str) -> str:
+    """Compact resolved comment body replacing an earlier finding comment once fixed."""
+    inner = _strip_leading_markers(body)
+    parts = [
+        STICKY_MARKER,
+        "<!-- ca9-decision:pass -->",
+        "## ca9 Supply-Chain PR Review — **PASS** (resolved)",
+        "",
+        "All previously flagged supply-chain findings are resolved.",
+    ]
+    if inner:
+        parts.extend(
+            [
+                "",
+                "<details><summary>Latest review summary</summary>",
+                "",
+                inner,
+                "",
+                "</details>",
+            ]
+        )
+    return "\n".join(parts) + "\n"
+
+
+def _should_create_comment(comment_on: str, decision: str | None) -> bool:
+    if comment_on == "always":
+        return True
+    if comment_on == "findings":
+        return decision != "pass"
+    if comment_on == "block":
+        return decision == "block"
+    raise ValueError(f"comment_on must be one of {VALID_COMMENT_ON}, got {comment_on!r}")
+
+
 def upsert_pr_comment(
     *,
     api_url: str,
@@ -134,10 +211,23 @@ def upsert_pr_comment(
     body: str,
     request_fn=_github_request,
     expected_login: str | None = None,
+    comment_on: str = "findings",
+    decision: str | None = None,
+    exit_code: str | None = None,
 ) -> dict[str, Any]:
+    mode = comment_on.strip().lower()
+    if mode not in VALID_COMMENT_ON:
+        raise ValueError(f"comment_on must be one of {VALID_COMMENT_ON}, got {comment_on!r}")
+
+    resolved_decision = (
+        decision.strip().lower()
+        if isinstance(decision, str) and decision.strip()
+        else extract_decision(body, exit_code=exit_code)
+    )
+    should_create = _should_create_comment(mode, resolved_decision)
+
     if STICKY_MARKER not in body:
         body = f"{STICKY_MARKER}\n{body}"
-    body = truncate_comment_body(body)
 
     base = api_url.rstrip("/")
     actor_login = expected_login or _resolve_actor_login(base, token, request_fn)
@@ -162,14 +252,40 @@ def upsert_pr_comment(
             break
 
     if existing_id is not None:
+        if resolved_decision == "pass" and mode != "always":
+            final_body = truncate_comment_body(build_resolved_comment_body(body))
+            action_name = "resolved"
+        else:
+            final_body = truncate_comment_body(body)
+            action_name = "updated"
         patch_url = f"{base}/repos/{repository}/issues/comments/{existing_id}"
-        res = request_fn(patch_url, token=token, method="PATCH", payload={"body": body})
-        return {"action": "updated", "comment_id": existing_id, "response": res}
+        res = request_fn(patch_url, token=token, method="PATCH", payload={"body": final_body})
+        return {
+            "action": action_name,
+            "comment_id": existing_id,
+            "decision": resolved_decision,
+            "response": res,
+        }
 
+    if not should_create:
+        return {
+            "action": "skipped",
+            "comment_id": None,
+            "decision": resolved_decision,
+            "reason": "clean_pr" if resolved_decision == "pass" else "below_comment_threshold",
+            "response": None,
+        }
+
+    final_body = truncate_comment_body(body)
     post_url = f"{base}/repos/{repository}/issues/{pr_number}/comments"
-    res = request_fn(post_url, token=token, method="POST", payload={"body": body})
+    res = request_fn(post_url, token=token, method="POST", payload={"body": final_body})
     comment_id = res.get("id") if isinstance(res, dict) else None
-    return {"action": "created", "comment_id": comment_id, "response": res}
+    return {
+        "action": "created",
+        "comment_id": comment_id,
+        "decision": resolved_decision,
+        "response": res,
+    }
 
 
 def _append_step_summary(body: str) -> None:
@@ -185,10 +301,40 @@ def _append_step_summary(body: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
-    if len(args) != 1:
-        print("Usage: post_pr_comment.py <markdown_report_path>", file=sys.stderr)
+    comment_on = os.environ.get("CA9_COMMENT_ON", "findings").strip().lower() or "findings"
+    exit_code = os.environ.get("CA9_EXIT_CODE", "").strip() or None
+    skip_summary = os.environ.get("CA9_SKIP_STEP_SUMMARY", "").strip().lower() == "true"
+
+    positional: list[str] = []
+    idx = 0
+    while idx < len(args):
+        if args[idx] == "--comment-on":
+            if idx + 1 >= len(args):
+                print("Missing value for --comment-on", file=sys.stderr)
+                return 2
+            comment_on = args[idx + 1].strip().lower()
+            idx += 2
+        elif args[idx].startswith("--comment-on="):
+            comment_on = args[idx].split("=", 1)[1].strip().lower()
+            idx += 1
+        else:
+            positional.append(args[idx])
+            idx += 1
+
+    if len(positional) != 1:
+        print(
+            "Usage: post_pr_comment.py [--comment-on findings|block|always] <markdown_report_path>",
+            file=sys.stderr,
+        )
         return 2
-    report_path = Path(args[0])
+    if comment_on not in VALID_COMMENT_ON:
+        print(
+            f"Invalid comment-on value {comment_on!r}; expected one of: {', '.join(VALID_COMMENT_ON)}",
+            file=sys.stderr,
+        )
+        return 2
+
+    report_path = Path(positional[0])
     if not report_path.is_file():
         print(f"ca9 report file not found: {report_path}", file=sys.stderr)
         return 1
@@ -214,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
             pr_number=pr_number,
             token=token,
             body=body,
+            comment_on=comment_on,
+            exit_code=exit_code,
         )
     except urllib.error.HTTPError as exc:
         if exc.code == 403:
@@ -221,13 +369,23 @@ def main(argv: list[str] | None = None) -> int:
                 "::warning::Skipping ca9 PR comment (HTTP 403 — read-only token on fork PR or "
                 "missing pull-requests: write permission). Writing report to job summary instead."
             )
-            _append_step_summary(body)
+            if not skip_summary:
+                _append_step_summary(body)
             return 0
         print(f"Failed to post ca9 PR comment (HTTP {exc.code}): {exc.reason}", file=sys.stderr)
         return 1
     except urllib.error.URLError as exc:
         print(f"Failed to post ca9 PR comment: {exc.reason}", file=sys.stderr)
         return 1
+
+    if result["action"] == "skipped":
+        if not skip_summary:
+            _append_step_summary(body)
+        print(
+            f"ca9 PR comment skipped (decision={result.get('decision') or 'unknown'}, "
+            f"comment-on={comment_on}; PR kept quiet)."
+        )
+        return 0
 
     print(f"ca9 PR comment {result['action']} (id={result['comment_id']}).")
     return 0

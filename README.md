@@ -41,6 +41,26 @@ ca9 setup claude --install
 ca9 guard check "pip install claude-helper"
 ```
 
+## Why teams trust ca9 (quieter, with receipts)
+
+Security tools lose developer trust when they spam clean PRs or hide decisions behind black-box risk scores. ca9 stays quiet by default and lets you verify every claim on your own repository:
+
+- **Silent on clean PRs by default** — In GitHub Actions (`comment-pr: "true"`), `comment-on: findings` posts **zero comments on clean `PASS` PRs** (writing only to the job summary) and automatically collapses/resolves any previous sticky comment once a finding is fixed. Use `comment-on: block` for ultra-quiet shadow rollouts.
+- **Receipts, never black-box scores** — Every PR alert includes the sanitized unified code diff hunk or lockfile/config delta; every CVE verdict prints the AST import path, coverage scope, or exact evidence gap explaining why ca9 refused to guess.
+- **Zero SaaS, zero code execution, zero telemetry** — Everything runs locally or inside your CI runner (`--offline` supported); packages are never installed or executed.
+- **Verify on your own Snyk report or git history in 30 seconds:**
+
+```bash
+# Measure how quiet ca9 would have been on your repo's last 50 commits
+PYTHONPATH=src python scripts/pr_noise_benchmark.py --repo . --limit 50 --format markdown
+
+# Measure real alert reduction + evidence gaps on your own Snyk JSON
+snyk test --json > snyk.json
+ca9 check snyk.json --repo . --coverage coverage.json --show-confidence
+```
+
+See [Trust, Quietness & Verification](docs/guide/trust-and-noise.md) for the low-noise 3-stage CI rollout ladder, pinned self-replay numbers, and explicit documented blind spots.
+
 ## The problem
 
 Your SCA tool (Snyk, Dependabot, Trivy, pip-audit, OSV, or another scanner) flags every CVE in your dependency tree. You get 60 alerts. Your team scrambles. But many of those CVEs are in code your application **never imports, never calls, and never executes**.
@@ -99,7 +119,7 @@ ca9 combines repository evidence with advisory metadata to determine whether vul
 
 **1. Static analysis (AST import tracing)** — Parses every Python file in your repo and traces `import` statements. If a vulnerable package is never imported, it's unreachable.
 
-**2. Dependency inventory** — Uses declared dependencies, report metadata, local package metadata, `fyn.lock`, and npm `package-lock.json` when available to separate direct, transitive, imported, and unused packages.
+**2. Dependency inventory** — Uses declared dependencies, report metadata, local package metadata, and supported lockfiles to distinguish direct and transitive packages. Python reachability also uses import evidence.
 
 **3. Dynamic analysis (coverage.py)** — Checks whether vulnerable code was actually *executed* during your test suite. A package might be imported but the specific vulnerable function might never be called.
 
@@ -134,7 +154,7 @@ reachability, package inventory, artifact evidence, and policy decisions.
 | **Local analysis** | Runs in your repo/CI | Varies | Often requires source upload or hosted project import |
 | **Direct OSV scan** | Yes — `ca9 scan` queries OSV.dev directly | Not always | Varies |
 | **SCA report parsing** | Snyk, Dependabot, Trivy, Grype, OSV-Scanner, pip-audit | Native to each tool | Platform-specific |
-| **Package inventory** | Native manifests plus optional `fyn.lock` and npm `package-lock.json` artifacts, registries, and dependency edges | Varies | Varies |
+| **Package inventory** | Native manifests, `fyn.lock`, npm `package-lock.json`, and pnpm `pnpm-lock.yaml` v9, with dependency edges and available artifact evidence | Varies | Varies |
 | **Supply-chain vetting** | Malware advisories, registry trust, artifact hashes, package age with local feeds, source-only risk, dependency confusion, workflow risk, and license policy | Varies | Varies |
 | **Protection posture** | One local `ca9 protect` report for install-workflow coverage, feed state, exception hygiene, package policy, and Actions trust boundaries | Varies | Varies |
 | **Static + dynamic evidence** | Imports, dependency graph, coverage, API usage | Usually package-level alerts | Varies by vendor and integration |
@@ -152,7 +172,7 @@ pip workflows.**
 | Surface | Current capability |
 |---|---|
 | CVE reachability | Parses Snyk, Dependabot, Trivy, Grype, OSV-Scanner, and pip-audit reports; scans OSV directly; combines static import evidence, dependency graph evidence, optional coverage, vulnerable API rules, threat intel, accepted risks, and baselines. Non-Python report findings remain explicitly inconclusive. |
-| Inventory | Reads Python manifests and requirements files (including `--hash` pins, bare `git+`/URL/local-path lines, and whether `--index-url` is exclusive or `--extra-index-url`/`--find-links` merge indexes), `fyn.lock`, and npm `package-lock.json` v2/v3 with full dependency graphs, registries, artifact URLs, hashes, and npm SRI integrity; `uv.lock`, `poetry.lock`, and `Pipfile.lock` currently contribute versions for declared direct dependencies only. |
+| Inventory | Reads Python manifests and requirements files with source and hash pins. `fyn.lock`, npm `package-lock.json` v2/v3, and `pnpm-lock.yaml` v9 provide dependency graphs and available artifact pins. pnpm inventory includes workspace links and package-manager dependencies. `uv.lock`, `poetry.lock`, and `Pipfile.lock` contribute versions for declared Python dependencies. |
 | Vetting | Gates untrusted registries, dependency confusion, missing hashes, direct URL/Git/mutable sources, local feed malware, optional OSV malware queries, package age, workflow risk, artifact code heuristics, and license policy. |
 | Protection posture | `ca9 protect` detects dependency workflows, validates enforceable npm locks and pip requirements, reports unsupported managers, feed readiness, expired exceptions, package-policy decisions, and local GitHub Actions risks in table, JSON, Markdown, or SARIF. |
 | Artifact analysis | Hash-verifies and safely unpacks Python wheels/sdists and npm tarballs (lockfile artifacts, local sdist/wheel requirement paths, and pinned PyPI requirements resolved through the PyPI JSON API); scans Python startup/install/import-time behavior and npm lifecycle, encoded execution, credential exfiltration, and wallet/network API hijacking patterns without executing package code. |

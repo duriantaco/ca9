@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -41,25 +42,47 @@ def _normalize_https_origin(value: str) -> str:
     return raw if "://" in raw else f"https://{raw}"
 
 
+@dataclass(frozen=True)
+class _TrustedReviewConfig:
+    trusted_registries: tuple[str, ...] = ()
+    private_registries: tuple[str, ...] = ()
+    internal_packages: tuple[str, ...] = ()
+    ignore_paths: tuple[str, ...] = ()
+
+
 def _load_trusted_review_policy(
     policy_path: Path,
     repo_path: Path,
     base_ref: str,
-) -> tuple[str, ...]:
-    """Load allowed registries from ``policy_path`` safely.
+) -> _TrustedReviewConfig:
+    """Load review policy settings from ``policy_path`` safely.
 
     If ``policy_path`` lives inside ``repo_path``, read it from ``base_ref`` so an
-    untrusted PR cannot widen ``registries.allow`` in its own diff.
+    untrusted PR cannot widen ``registries.allow`` or ``review.ignore_paths`` in
+    its own diff.
     """
     from ca9.package_policy import validate_package_policy
+
+    def _extract(policy) -> _TrustedReviewConfig:
+        return _TrustedReviewConfig(
+            trusted_registries=tuple(
+                _normalize_https_origin(h) for h in policy.registries.allow if h.strip()
+            ),
+            private_registries=tuple(
+                _normalize_https_origin(h) for h in policy.review.private_registries if h.strip()
+            ),
+            internal_packages=tuple(
+                p.strip() for p in policy.review.internal_packages if p.strip()
+            ),
+            ignore_paths=tuple(p.strip() for p in policy.review.ignore_paths if p.strip()),
+        )
 
     repo_resolved = repo_path.resolve()
     policy_resolved = policy_path.resolve()
     try:
         rel = policy_resolved.relative_to(repo_resolved).as_posix()
     except ValueError:
-        policy = validate_package_policy(policy_resolved)
-        return tuple(_normalize_https_origin(h) for h in policy.registries.allow if h.strip())
+        return _extract(validate_package_policy(policy_resolved))
 
     proc = subprocess.run(
         ["git", "-C", str(repo_resolved), "show", f"{base_ref}:{rel}"],
@@ -67,13 +90,12 @@ def _load_trusted_review_policy(
         check=False,
     )
     if proc.returncode != 0:
-        # Policy file did not exist in base_ref; do not trust PR-added registry relaxations.
-        return ()
+        # Policy file did not exist in base_ref; do not trust PR-added relaxations.
+        return _TrustedReviewConfig()
     with TemporaryDirectory(prefix="ca9-review-policy-") as tmp:
         base_policy = Path(tmp) / "ca9.toml"
         base_policy.write_bytes(proc.stdout)
-        policy = validate_package_policy(base_policy)
-        return tuple(_normalize_https_origin(h) for h in policy.registries.allow if h.strip())
+        return _extract(validate_package_policy(base_policy))
 
 
 @click.command(name="review")
@@ -157,6 +179,13 @@ def _load_trusted_review_policy(
     help="Internal package glob (e.g. acme-*); skipped from public registry lookups.",
 )
 @click.option(
+    "--exclude",
+    "exclude_paths",
+    multiple=True,
+    metavar="GLOB",
+    help="Exclude dependency manifest/lockfile paths matching GLOB (e.g. examples/**, demos/**).",
+)
+@click.option(
     "--no-scan-artifacts",
     is_flag=True,
     help="Compare lock metadata only; changed artifact behavior remains incomplete.",
@@ -194,6 +223,7 @@ def review_cmd(
     trusted_registries: tuple[str, ...],
     private_registries: tuple[str, ...],
     internal_packages: tuple[str, ...],
+    exclude_paths: tuple[str, ...],
     no_scan_artifacts: bool,
     offline: bool,
     context_lines: int,
@@ -243,15 +273,22 @@ def review_cmd(
         raise click.UsageError("Base Git ref cannot be empty.")
 
     extra_trusted = [_normalize_https_origin(item) for item in trusted_registries if item.strip()]
+    extra_private = [_normalize_https_origin(item) for item in private_registries if item.strip()]
+    extra_internal = [item.strip() for item in internal_packages if item.strip()]
+    extra_ignores = [item.strip() for item in exclude_paths if item.strip()]
     if policy_path is not None:
         try:
-            extra_trusted.extend(_load_trusted_review_policy(policy_path, repo_path, resolved_base))
+            trusted_cfg = _load_trusted_review_policy(policy_path, repo_path, resolved_base)
         except ValueError as exc:
             raise click.UsageError(str(exc)) from None
+        extra_trusted.extend(trusted_cfg.trusted_registries)
+        extra_private.extend(trusted_cfg.private_registries)
+        extra_internal.extend(trusted_cfg.internal_packages)
+        extra_ignores.extend(trusted_cfg.ignore_paths)
 
-    normalized_private = tuple(
-        dict.fromkeys(_normalize_https_origin(item) for item in private_registries if item.strip())
-    )
+    normalized_private = tuple(dict.fromkeys(extra_private))
+    normalized_internal = tuple(dict.fromkeys(extra_internal))
+    normalized_ignores = tuple(dict.fromkeys(extra_ignores))
 
     try:
         pr_report = review_git_diff(
@@ -265,7 +302,8 @@ def review_cmd(
             cache_dir=cache_dir,
             trusted_registries=tuple(dict.fromkeys(extra_trusted)),
             private_registries=normalized_private,
-            internal_packages=internal_packages,
+            internal_packages=normalized_internal,
+            ignore_paths=normalized_ignores,
         )
     except ValueError as exc:
         raise click.UsageError(str(exc)) from None

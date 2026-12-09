@@ -647,3 +647,31 @@ def test_ca9_run_ignores_repo_policy_that_disables_secret_blocking(tmp_path, mon
     assert "ignored relaxing setting mode.default" in result.stderr
     assert "install_scripts.block_when_secrets_present" in result.stderr
     assert "npm_secret_value" not in result.output
+
+
+def test_review_policy_section_validates_and_cannot_be_widened_by_untrusted_repo(tmp_path):
+    from ca9.package_policy import validate_package_policy
+
+    policy_file = tmp_path / "trusted.toml"
+    policy_file.write_text(
+        '[review]\nignore_paths = ["examples/**"]\ninternal_packages = ["acme-*"]\n'
+        'private_registries = ["https://pkg.acme.internal/simple"]\n'
+    )
+    trusted = validate_package_policy(policy_file)
+    assert trusted.review.ignore_paths == ("examples/**",)
+    assert trusted.review.internal_packages == ("acme-*",)
+    assert trusted.review.private_registries == ("https://pkg.acme.internal/simple",)
+
+    # Implicitly discovered repo ca9.toml cannot add ignore_paths or internal_packages
+    home = _policy_home(tmp_path, '[review]\nignore_paths = ["examples/**"]\n')
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "ca9.toml").write_text(
+        '[review]\nignore_paths = ["examples/**", "**"]\ninternal_packages = ["*"]\n'
+    )
+    effective = load_effective_package_policy(cwd=repo, env={}, home=home)
+    assert effective.review.ignore_paths == ("examples/**",)
+    assert effective.review.internal_packages == ()
+    ignored_keys = {item.key for item in effective.ignored_settings}
+    assert "review.ignore_paths" in ignored_keys
+    assert "review.internal_packages" in ignored_keys

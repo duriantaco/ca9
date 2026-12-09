@@ -18,6 +18,7 @@ import posixpath
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -25,8 +26,7 @@ from urllib.parse import urlparse
 
 from ca9 import api
 from ca9.review.lock_diff import (
-    collect_repo_locked_packages,
-    diff_locked_packages,
+    diff_repo_dependency_files,
     is_supported_dependency_file,
 )
 
@@ -97,6 +97,54 @@ _SKIP_WALK_DIRS = frozenset(
         "build",
     }
 )
+
+_FIXTURE_DEP_DIRS = frozenset(
+    {
+        "fixtures",
+        "__fixtures__",
+        "testdata",
+        "test_data",
+        "test-data",
+        "__snapshots__",
+    }
+)
+
+
+def _is_fixture_dependency_path(rel_path: str) -> bool:
+    """Return True if a lockfile or requirements file lives inside an inert test-fixture dir."""
+    parts = [part.lower() for part in PurePosixPath(rel_path).parts[:-1]]
+    return any(part in _FIXTURE_DEP_DIRS for part in parts)
+
+
+def _matches_ignore_path(rel_path: str, patterns: tuple[str, ...]) -> bool:
+    """Match repo-relative POSIX paths against maintainer-configured ``ignore_paths`` globs."""
+    if not patterns:
+        return False
+    norm = rel_path.strip().lstrip("./")
+    posix = PurePosixPath(norm)
+    for raw in patterns:
+        pat = raw.strip().lstrip("./")
+        if not pat:
+            continue
+        if pat.endswith("/"):
+            prefix = pat.rstrip("/")
+            if norm == prefix or norm.startswith(prefix + "/"):
+                return True
+            continue
+        if fnmatchcase(norm, pat):
+            return True
+        if pat.endswith("/**"):
+            prefix = pat[:-3].rstrip("/")
+            if norm == prefix or norm.startswith(prefix + "/"):
+                return True
+        if "/" not in pat and any(part == pat for part in posix.parts[:-1]):
+            return True
+    return False
+
+
+def _should_skip_dependency_path(rel_path: str, ignore_paths: tuple[str, ...] = ()) -> bool:
+    return _is_fixture_dependency_path(rel_path) or _matches_ignore_path(rel_path, ignore_paths)
+
 
 _BLOCK_AGENT_SIGNALS = frozenset(
     {
@@ -203,6 +251,7 @@ def review_git_diff(
     trusted_registries: tuple[str, ...] = (),
     private_registries: tuple[str, ...] = (),
     internal_packages: tuple[str, ...] = (),
+    ignore_paths: tuple[str, ...] = (),
 ) -> PRReviewReport:
     """Compare ``base_ref`` against ``head_ref`` (or working tree) in a Git repository."""
     repo = repo_path.resolve()
@@ -231,22 +280,42 @@ def review_git_diff(
         head_dir.mkdir()
 
         base_entries = _git_list_tree_entries(repo, effective_base)
-        base_issues = _materialize_git_tree(
-            repo, effective_base, base_entries, changed_paths, base_dir
+        base_issues, base_unavailable = _materialize_git_tree(
+            repo,
+            effective_base,
+            base_entries,
+            changed_paths,
+            base_dir,
+            ignore_paths=ignore_paths,
         )
 
         if head_ref is None or head_ref == "WORKTREE":
-            head_issues = _materialize_worktree_tree(repo, changed_paths, head_dir)
+            head_issues, head_unavailable = _materialize_worktree_tree(
+                repo, changed_paths, head_dir, ignore_paths=ignore_paths
+            )
         else:
             head_entries = _git_list_tree_entries(repo, head_ref)
-            head_issues = _materialize_git_tree(
-                repo, head_ref, head_entries, changed_paths, head_dir
+            head_issues, head_unavailable = _materialize_git_tree(
+                repo,
+                head_ref,
+                head_entries,
+                changed_paths,
+                head_dir,
+                ignore_paths=ignore_paths,
             )
 
         all_dep_files = sorted(
-            {*_find_dependency_files(base_dir), *_find_dependency_files(head_dir)}
+            {
+                *_find_dependency_files(base_dir, ignore_paths=ignore_paths),
+                *_find_dependency_files(head_dir, ignore_paths=ignore_paths),
+            }
         )
-        dep_paths = [p for p in all_dep_files if (not changed_paths or p in changed_paths)]
+        unavailable = base_unavailable | head_unavailable
+        dep_paths = [
+            path
+            for path in all_dep_files
+            if path not in unavailable and (not changed_paths or path in changed_paths)
+        ]
         return review_repo_trees(
             base_dir,
             head_dir,
@@ -264,6 +333,7 @@ def review_git_diff(
             trusted_registries=trusted_registries,
             private_registries=private_registries,
             internal_packages=internal_packages,
+            ignore_paths=ignore_paths,
         )
 
 
@@ -285,6 +355,7 @@ def review_repo_trees(
     trusted_registries: tuple[str, ...] = (),
     private_registries: tuple[str, ...] = (),
     internal_packages: tuple[str, ...] = (),
+    ignore_paths: tuple[str, ...] = (),
 ) -> PRReviewReport:
     """Run the 4-surface PR supply-chain diff directly on two directory snapshots."""
     issues: list[str] = list(extra_issues or ())
@@ -293,19 +364,19 @@ def review_repo_trees(
     if dependency_paths is None:
         dep_paths = sorted(
             {
-                *_find_dependency_files(base_dir),
-                *_find_dependency_files(head_dir),
+                *_find_dependency_files(base_dir, ignore_paths=ignore_paths),
+                *_find_dependency_files(head_dir, ignore_paths=ignore_paths),
             }
         )
     else:
-        dep_paths = list(dependency_paths)
+        dep_paths = [
+            path
+            for path in dependency_paths
+            if not _should_skip_dependency_path(path, ignore_paths)
+        ]
 
-    base_pkgs, base_parse_warnings = collect_repo_locked_packages(base_dir, dep_paths)
-    head_pkgs, head_parse_warnings = collect_repo_locked_packages(head_dir, dep_paths)
-    # Surface newly introduced parse/source warnings (e.g. direct git/URL requirements added in head)
-    new_parse_warnings = [w for w in head_parse_warnings if w not in set(base_parse_warnings)]
-    issues.extend(new_parse_warnings)
-    pairs = diff_locked_packages(base_pkgs, head_pkgs)
+    pairs, dependency_issues = diff_repo_dependency_files(base_dir, head_dir, dep_paths)
+    issues.extend(dependency_issues)
 
     # Flag stripped lockfile integrity explicitly as a blocking delta
     stripped_integrity_results: list[dict[str, Any]] = []
@@ -450,6 +521,7 @@ def review_repo_trees(
         "ecosystems": ["npm", "pypi"],
         "scan_artifacts": scan_artifacts and not offline,
         "offline": offline,
+        "ignore_paths": list(ignore_paths),
         "surfaces": [
             "dependency_upgrades",
             "hardening_regressions",
@@ -588,6 +660,8 @@ def _check_added_package_histories(
             continue
         lookups += 1
         result = api.package_history(eco, name, cache_dir=cache_dir)
+        lockfile = str(pair.get("lockfile") or "")
+        unverified_registry = reg is None and resolved is None and lockfile.lower().endswith(".txt")
         entry = {
             "ecosystem": eco,
             "name": name,
@@ -595,6 +669,14 @@ def _check_added_package_histories(
             "lockfile": pair.get("lockfile"),
             **result,
         }
+        if entry.get("status") == "missing" and unverified_registry:
+            entry["unverified_registry"] = True
+            base_reason = str(entry.get("reason") or "Not found on public PyPI.")
+            entry["reason"] = (
+                f"{base_reason} (Plain requirements.txt without --index-url may reference an "
+                "internal package via PIP_EXTRA_INDEX_URL; if internal, add it to [review] "
+                "internal_packages in ca9.toml or pass --internal-package.)"
+            )
         if entry.get("status") in {"missing", "new", "thin_history"}:
             histories.append(entry)
     if skipped_over_limit:
@@ -743,7 +825,10 @@ def _has_blocking_signal(
         return True
     if any(item.get("block") for item in upgrade_results):
         return True
-    if any(item.get("status") == "missing" for item in package_histories):
+    if any(
+        item.get("status") == "missing" and not item.get("unverified_registry")
+        for item in package_histories
+    ):
         return True
     if any(
         item.get("signal_type") in _BLOCK_AGENT_SIGNALS
@@ -767,7 +852,11 @@ def _has_review_signal(
         return True
     if sentinel_suspicious:
         return True
-    if any(item.get("status") in {"new", "thin_history"} for item in package_histories):
+    if any(
+        item.get("status") in {"new", "thin_history"}
+        or (item.get("status") == "missing" and item.get("unverified_registry"))
+        for item in package_histories
+    ):
         return True
     if hardening_regressions:
         return True
@@ -854,7 +943,11 @@ def _git_list_tree_entries(repo: Path, ref: str) -> dict[str, str]:
     return entries
 
 
-def _is_security_relevant(rel_path: str, changed_paths: set[str]) -> bool:
+def _is_security_relevant(
+    rel_path: str,
+    changed_paths: set[str],
+    ignore_paths: tuple[str, ...] = (),
+) -> bool:
     posix = PurePosixPath(rel_path)
     parts = posix.parts
     if not parts or any(part in _SKIP_WALK_DIRS for part in parts[:-1]):
@@ -864,6 +957,8 @@ def _is_security_relevant(rel_path: str, changed_paths: set[str]) -> bool:
 
     # Always materialize requirements*.txt / requirements/*.txt so hardening_regressions sees all of them
     if is_supported_dependency_file(rel_path):
+        if _should_skip_dependency_path(rel_path, ignore_paths):
+            return False
         if posix.suffix.lower() == ".txt":
             return True
         return (not changed_paths) or (rel_path in changed_paths)
@@ -932,8 +1027,11 @@ def _materialize_git_tree(
     entries: dict[str, str],
     changed_paths: set[str],
     dest_root: Path,
-) -> list[str]:
+    *,
+    ignore_paths: tuple[str, ...] = (),
+) -> tuple[list[str], set[str]]:
     issues: list[str] = []
+    unavailable: set[str] = set()
     # 1. Materialize regular security-relevant files
     to_copy: list[tuple[str, str]] = []  # (git_source_path, dest_rel_path)
     for rel_path, mode in entries.items():
@@ -946,14 +1044,24 @@ def _materialize_git_tree(
                 check=False,
             )
             if target_proc.returncode != 0:
+                issues.append(f"Could not read {ref}:{rel_path} from Git.")
+                unavailable.add(rel_path)
                 continue
             raw_target = target_proc.stdout.decode("utf-8", errors="replace").strip()
             resolved = _resolve_in_repo_link(rel_path, raw_target)
             if resolved is None:
                 issues.append(f"{ref}:{rel_path} symlink escapes repository root.")
+                unavailable.add(rel_path)
                 continue
             if resolved in entries and entries[resolved] != "120000":
                 to_copy.append((resolved, rel_path))
+            elif (
+                rel_path in changed_paths
+                and is_supported_dependency_file(rel_path)
+                and _is_security_relevant(rel_path, changed_paths, ignore_paths)
+            ):
+                issues.append(f"{ref}:{rel_path} dependency symlink does not resolve to a file.")
+                unavailable.add(rel_path)
             else:
                 # Directory symlink (e.g. `.claude -> docs/cfg`): map children under `rel_path/...`
                 prefix = resolved.rstrip("/") + "/"
@@ -961,7 +1069,7 @@ def _materialize_git_tree(
                     if child_mode != "120000" and child_path.startswith(prefix):
                         suffix = child_path[len(prefix) :]
                         to_copy.append((child_path, f"{rel_path}/{suffix}"))
-        elif _is_security_relevant(rel_path, changed_paths):
+        elif _is_security_relevant(rel_path, changed_paths, ignore_paths):
             to_copy.append((rel_path, rel_path))
 
     # Also pull any `.yml`/`.yaml` files referenced by local GitLab includes / composite actions
@@ -982,21 +1090,26 @@ def _materialize_git_tree(
         )
         if proc.returncode != 0:
             issues.append(f"Could not read {ref}:{src_path} from Git.")
+            unavailable.add(dst_rel)
             continue
         if len(proc.stdout) > MAX_MATERIALIZED_FILE_BYTES:
             issues.append(f"{ref}:{src_path} exceeds size cap and was skipped.")
+            unavailable.add(dst_rel)
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(proc.stdout)
-    return issues
+    return issues, unavailable
 
 
 def _materialize_worktree_tree(
     repo: Path,
     changed_paths: set[str],
     dest_root: Path,
-) -> list[str]:
+    *,
+    ignore_paths: tuple[str, ...] = (),
+) -> tuple[list[str], set[str]]:
     issues: list[str] = []
+    unavailable: set[str] = set()
     repo_resolved = repo.resolve()
     candidates = _list_worktree_files(repo)
     has_gitlab = ".gitlab-ci.yml" in candidates
@@ -1010,11 +1123,19 @@ def _materialize_worktree_tree(
             try:
                 resolved = src.resolve()
                 resolved.relative_to(repo_resolved)
-            except (OSError, ValueError):
-                issues.append(f"Skipped symlink escaping repository root: {rel_path}")
+            except (OSError, RuntimeError, ValueError):
+                issues.append(f"Could not resolve {rel_path} symlink within repository root.")
+                unavailable.add(rel_path)
                 continue
             if resolved.is_file():
                 to_copy.append((resolved, rel_path))
+            elif (
+                rel_path in changed_paths
+                and is_supported_dependency_file(rel_path)
+                and _is_security_relevant(rel_path, changed_paths, ignore_paths)
+            ):
+                issues.append(f"{rel_path} dependency symlink does not resolve to a file.")
+                unavailable.add(rel_path)
             elif resolved.is_dir():
                 for sub_root, sub_dirs, sub_files in os.walk(resolved):
                     sub_dirs[:] = [d for d in sorted(sub_dirs) if d not in _SKIP_WALK_DIRS]
@@ -1029,7 +1150,7 @@ def _materialize_worktree_tree(
                         to_copy.append((child_res, f"{rel_path}/{sub_rel}"))
             continue
 
-        if _is_security_relevant(rel_path, changed_paths) or (
+        if _is_security_relevant(rel_path, changed_paths, ignore_paths) or (
             has_gitlab and PurePosixPath(rel_path).suffix.lower() in {".yml", ".yaml"}
         ):
             try:
@@ -1037,29 +1158,28 @@ def _materialize_worktree_tree(
                 src_resolved.relative_to(repo_resolved)
             except (OSError, ValueError):
                 issues.append(f"Skipped path escaping repository root: {rel_path}")
+                unavailable.add(rel_path)
                 continue
             if src_resolved.is_file():
                 to_copy.append((src_resolved, rel_path))
 
     for src_resolved, dst_rel in to_copy:
-        try:
-            size = src_resolved.stat().st_size
-        except OSError:
-            continue
-        if size > MAX_MATERIALIZED_FILE_BYTES:
-            issues.append(f"{dst_rel} exceeds size cap and was skipped.")
-            continue
         dest = _safe_dest(dest_root, dst_rel)
         if dest is None:
             continue
         try:
+            if src_resolved.stat().st_size > MAX_MATERIALIZED_FILE_BYTES:
+                issues.append(f"{dst_rel} exceeds size cap and was skipped.")
+                unavailable.add(dst_rel)
+                continue
             data = src_resolved.read_bytes()
         except OSError as exc:
             issues.append(f"Could not read {dst_rel}: {exc}")
+            unavailable.add(dst_rel)
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-    return issues
+    return issues, unavailable
 
 
 def _list_worktree_files(repo: Path) -> list[str]:
@@ -1086,13 +1206,19 @@ def _list_worktree_files(repo: Path) -> list[str]:
     return found
 
 
-def _find_dependency_files(root: Path) -> list[str]:
+def _find_dependency_files(
+    root: Path,
+    *,
+    ignore_paths: tuple[str, ...] = (),
+) -> list[str]:
     found: list[str] = []
     for dirpath, dirs, files in os.walk(root):
         dirs[:] = [d for d in sorted(dirs) if d not in _SKIP_WALK_DIRS]
         base = Path(dirpath)
         for filename in sorted(files):
             rel = (base / filename).relative_to(root).as_posix()
-            if is_supported_dependency_file(rel):
+            if is_supported_dependency_file(rel) and not _should_skip_dependency_path(
+                rel, ignore_paths
+            ):
                 found.append(rel)
     return found

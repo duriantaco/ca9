@@ -72,6 +72,7 @@ nav:
       - Supported Formats: guide/formats.md
       - Dynamic Analysis: guide/coverage.md
       - Proof Standards: guide/proof-standards.md
+      - Trust & Quietness: guide/trust-and-noise.md
       - Positioning: guide/positioning.md
   - Integrations:
       - GitHub Action: integrations/github-action.md

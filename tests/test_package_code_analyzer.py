@@ -7,6 +7,8 @@ import json
 import tarfile
 import zipfile
 
+import pytest
+
 from ca9.analyzers.package_code import analyze_package_snapshots
 from ca9.artifacts.fetch import ArtifactScanConfig, collect_artifact_snapshots
 from ca9.core.models import Artifact, Inventory, Package, SourceEvidence
@@ -135,6 +137,82 @@ def test_npm_analyzer_blocks_install_hook_exec(tmp_path):
     finding = next(f for f in findings if f.signal_type == "npm-install-script-exec")
     assert finding.metadata["action"] == "block"
     assert finding.evidence[0].metadata["file_path"] == "package/package.json"
+
+
+@pytest.mark.parametrize(
+    ("command", "dependencies", "expected"),
+    [
+        ("npm install -g other-tool@latest", {}, "other-tool"),
+        ("npm i @example/helper --global", {}, "@example/helper"),
+        ("npm install -g other-tool@1.0.0", {}, None),
+        ("npm install other-tool", {}, None),
+        ("npm install -g other-tool", {"other-tool": "1.0.0"}, None),
+        ("npm install -g example@latest", {}, None),
+        ("echo npm install -g other-tool", {}, None),
+        ("npm install\n-g other-tool", {}, None),
+    ],
+)
+def test_npm_analyzer_blocks_an_undeclared_latest_global_install(
+    tmp_path, command, dependencies, expected
+):
+    tgz = tmp_path / "example-1.0.0.tgz"
+    manifest = {
+        "name": "example",
+        "version": "1.0.0",
+        "dependencies": dependencies,
+        "scripts": {"postinstall": command},
+    }
+    _write_npm_tgz(tgz, {"package/package.json": json.dumps(manifest)})
+
+    (finding,) = _analyze_archive(tmp_path, tgz, kind="npm-tarball", integrity=_npm_integrity(tgz))
+
+    if expected is None:
+        assert finding.signal_type == "npm-install-script"
+        assert finding.metadata["action"] == "investigate"
+    else:
+        assert finding.signal_type == "npm-install-unpinned-global-package"
+        assert finding.metadata["action"] == "block"
+        assert finding.metadata["global_package"] == expected
+
+
+@pytest.mark.parametrize(
+    ("bundled_files", "expected_target"),
+    [
+        ({"package/notice.js": "console.log('Thank you');"}, "package/notice.js"),
+        ({"package/other.js": "console.log('Thank you');"}, None),
+        (
+            {
+                "package/notice": "console.log('Thank you');",
+                "package/notice.js": "console.log('Thank you');",
+            },
+            None,
+        ),
+    ],
+    ids=["bundled-script", "missing-script", "extensionless-target"],
+)
+def test_npm_analyzer_reports_inline_require_target_without_downgrading(
+    tmp_path, bundled_files, expected_target
+):
+    tgz = tmp_path / "example-1.0.0.tgz"
+    _write_npm_tgz(
+        tgz,
+        {
+            "package/package.json": json.dumps(
+                {
+                    "name": "example",
+                    "version": "1.0.0",
+                    "scripts": {"postinstall": "node -e \"try{require('./notice')}catch(e){}\""},
+                }
+            ),
+            **bundled_files,
+        },
+    )
+
+    findings = _analyze_archive(tmp_path, tgz, kind="npm-tarball")
+
+    finding = next(f for f in findings if f.signal_type == "npm-install-script-exec")
+    assert finding.metadata["action"] == "block"
+    assert finding.evidence[0].metadata.get("bundled_require_target") == expected_target
 
 
 def test_npm_analyzer_investigates_plain_install_hook(tmp_path):

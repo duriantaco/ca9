@@ -345,17 +345,22 @@ def _parse_pnpm_lock(rel_path: str, raw_text: str) -> tuple[list[LockedPackage],
     except ImportError:
         return [], [f"{rel_path}: PyYAML is required to parse pnpm-lock.yaml"]
 
+    results: list[LockedPackage] = []
     try:
-        data = yaml.safe_load(raw_text)
+        # pnpm can store package-manager and workspace dependencies in separate documents.
+        for document in yaml.safe_load_all(raw_text):
+            if not isinstance(document, dict):
+                return [], [f"{rel_path}: expected a YAML mapping"]
+            packages = document.get("packages", {})
+            if not isinstance(packages, dict):
+                return [], [f"{rel_path}: expected a packages mapping"]
+            results.extend(_pnpm_locked_packages(rel_path, packages))
     except yaml.YAMLError as exc:
         return [], [f"{rel_path}: invalid YAML ({exc})"]
-    if not isinstance(data, dict):
-        return [], []
+    return results, []
 
-    packages = data.get("packages")
-    if not isinstance(packages, dict):
-        return [], []
 
+def _pnpm_locked_packages(rel_path: str, packages: dict[Any, Any]) -> list[LockedPackage]:
     results: list[LockedPackage] = []
     for key, entry in packages.items():
         if not isinstance(key, str):
@@ -385,7 +390,7 @@ def _parse_pnpm_lock(rel_path: str, raw_text: str) -> tuple[list[LockedPackage],
                 resolved=resolved,
             )
         )
-    return results, []
+    return results
 
 
 def _parse_pnpm_package_key(raw_key: str) -> tuple[str, str] | None:
@@ -800,25 +805,48 @@ def _extract_exact_pin(req: Requirement) -> str | None:
     return None
 
 
-def collect_repo_locked_packages(
-    repo_root: Path,
+def diff_repo_dependency_files(
+    base_root: Path,
+    head_root: Path,
     rel_paths: Iterable[str],
-) -> tuple[list[LockedPackage], list[str]]:
-    """Read and parse all supported dependency files from a materialized directory tree."""
-    packages: list[LockedPackage] = []
-    warnings: list[str] = []
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Compare readable dependency files and report gaps in the comparison."""
+    pairs: list[dict[str, Any]] = []
+    issues: list[str] = []
     for rel_path in sorted(set(rel_paths)):
         if not is_supported_dependency_file(rel_path):
             continue
-        target = repo_root / rel_path
-        if not target.is_file():
-            continue
+        base_path = base_root / rel_path
+        head_path = head_root / rel_path
         try:
-            raw = target.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            warnings.append(f"{rel_path}: unreadable ({exc})")
+            base_data = base_path.read_bytes() if base_path.is_file() else None
+            head_data = head_path.read_bytes() if head_path.is_file() else None
+            if base_data == head_data:
+                continue
+            base_packages, base_warnings = (
+                parse_dependency_file(rel_path, base_data.decode("utf-8"))
+                if base_data is not None
+                else ([], [])
+            )
+            head_packages, head_warnings = (
+                parse_dependency_file(rel_path, head_data.decode("utf-8"))
+                if head_data is not None
+                else ([], [])
+            )
+        except (OSError, UnicodeDecodeError) as exc:
+            issues.append(f"{rel_path}: unreadable dependency file ({exc})")
             continue
-        parsed, parse_warnings = parse_dependency_file(rel_path, raw)
-        packages.extend(parsed)
-        warnings.extend(parse_warnings)
-    return packages, warnings
+
+        if PurePosixPath(rel_path).name in SUPPORTED_LOCK_FILENAMES and (
+            base_warnings or head_warnings
+        ):
+            # A failed lockfile parse leaves no reliable inventory for this path.
+            issues.extend(base_warnings)
+            issues.extend(head_warnings)
+            continue
+
+        # Requirements warnings describe individual sources; the resolved pins still compare.
+        prior_warnings = set(base_warnings)
+        issues.extend(warning for warning in head_warnings if warning not in prior_warnings)
+        pairs.extend(diff_locked_packages(base_packages, head_packages))
+    return pairs, issues
