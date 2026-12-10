@@ -10,7 +10,7 @@ ca9 supports two kinds of input:
 - Existing SCA reports from tools such as Snyk, Dependabot, Trivy, Grype,
   OSV-Scanner, and pip-audit.
 - Repository or environment dependency inventory scanned directly against OSV.dev with `ca9 scan`.
-- Package inventory from manifests, `fyn.lock`, and npm `package-lock.json` with `ca9 inventory` and `ca9 vet`.
+- Package inventory from manifests, `fyn.lock`, npm `package-lock.json`, and pnpm `pnpm-lock.yaml` v9 with `ca9 inventory` and `ca9 vet`.
 
 It can also emit multiple output formats for humans, CI systems, code scanning, VEX workflows, and SBOM enrichment.
 
@@ -115,10 +115,13 @@ ca9 scan --repo . --max-osv-workers 16
 
 ## Input: Package inventory and lockfiles
 
-`ca9 inventory` and `ca9 vet` use the normalized inventory model. When `fyn.lock` or npm
-`package-lock.json` is present, ca9 reads it natively and extracts resolved packages,
-dependency edges, artifact URLs, artifact hashes or integrity values, source registries,
-groups, and markers or npm dependency classes.
+`ca9 inventory` and `ca9 vet` read `fyn.lock`, npm `package-lock.json`, and pnpm
+`pnpm-lock.yaml` v9. They extract resolved packages, dependency edges, and artifact
+evidence recorded in the lockfile. pnpm inventory includes workspace links, peer
+dependency variants, and the separate package-manager document when present.
+When pnpm records an integrity pin without a tarball URL, ca9 retains the pin.
+Use `ca9 vet --scan-artifacts --pnpm-registry URL` to locate the upstream archive
+at the selected registry and verify it against that pin.
 
 ```bash
 ca9 inventory --repo . -f json

@@ -10,6 +10,7 @@ package-lock entries from the public npm registry are eligible in vet.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -413,7 +414,13 @@ def check_npm_provenance(
     if lowered not in memo:
         try:
             memo[lowered] = _fetch_packument_for_provenance(url)
-        except (RegistryFetchError, urllib.error.URLError, OSError, ValueError) as exc:
+        except (
+            RegistryFetchError,
+            urllib.error.URLError,
+            http.client.HTTPException,
+            OSError,
+            ValueError,
+        ) as exc:
             memo[lowered] = None
             return _provenance_result("unknown", reason=f"registry fetch failed ({exc})")
     document = memo[lowered]

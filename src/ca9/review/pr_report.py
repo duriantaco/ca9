@@ -209,7 +209,7 @@ def write_job_summary(report: PullRequestReview) -> str:
 
 
 def write_full_markdown(report: PullRequestReview) -> str:
-    lines = [_overview(report)]
+    lines = [f"<!-- ca9-decision:{report.decision} -->", _overview(report)]
     for issue in report.issues:
         lines.extend(["", f"- Comparison · {_code(issue)}"])
     for lock in report.lockfiles:

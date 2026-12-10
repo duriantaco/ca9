@@ -5,6 +5,8 @@ The malicious-package records (OSV ``MAL-`` IDs) originate from the OpenSSF
 per-ecosystem export. GitHub advisories (``GHSA-``) tagged CWE-506 "Embedded
 Malicious Code" are malicious too. This script downloads those exports, keeps
 only the malicious records, and maps them into ca9's feed dataset shape.
+Reviewed registry incident reports can also supply exact affected versions
+when the upstream advisory does not distinguish malware from vulnerabilities.
 
 Exact versions and whole-package records go to ``<ecosystem>-malware``. Records
 that only give bounded version ranges go, with their OSV events kept verbatim,
@@ -52,6 +54,30 @@ SUMMARY_MAX = 300
 # OSV ecosystem name -> ca9 dataset ecosystem prefix.
 OSV_ECOSYSTEMS = {"npm": "npm", "PyPI": "pypi"}
 OSV_EXPORT_URL = "https://osv-vulnerabilities.storage.googleapis.com/{ecosystem}/all.zip"
+# PyPI confirmed these four published artifacts were compromised. The related
+# OSV record also covers two versions that PyPI did not identify as malicious.
+REVIEWED_MALWARE_RECORDS = {
+    "PyPI": {
+        "PYSEC-2024-154": {
+            "id": "PYSEC-2024-154",
+            "summary": "PyPI confirmed this Ultralytics release was compromised.",
+            "database_specific": {"malicious": True},
+            "affected": [
+                {
+                    "package": {"ecosystem": "PyPI", "name": "ultralytics"},
+                    "versions": ["8.3.41", "8.3.42", "8.3.45", "8.3.46"],
+                }
+            ],
+            "references": [
+                {
+                    "type": "REPORT",
+                    "url": "https://blog.pypi.org/posts/2024-12-11-ultralytics-attack-analysis/",
+                }
+            ],
+        }
+    }
+}
+MASTRA_INCIDENT_RECORDS = Path(__file__).with_name("reviewed_malware") / "mastra-2026-06-17.json"
 # Range types whose events describe package versions (GIT ranges describe commits).
 VERSION_RANGE_TYPES = {"SEMVER", "ECOSYSTEM"}
 UPPER_BOUND_EVENTS = ("fixed", "last_affected", "limit")
@@ -407,9 +433,31 @@ def build_bundle(
         osv_ecosystem: fetch_osv_export(osv_ecosystem, source_url=overrides.get(osv_ecosystem))
         for osv_ecosystem in OSV_ECOSYSTEMS
     }
+    for ecosystem, reviewed in REVIEWED_MALWARE_RECORDS.items():
+        upstream = records_by_osv_ecosystem[ecosystem]
+        records_by_osv_ecosystem[ecosystem] = [
+            *reviewed.values(),
+            *(record for record in upstream if record.get("id") not in reviewed),
+        ]
+    # Keep upstream entries first so existing exact matches retain their advisory IDs.
+    records_by_osv_ecosystem["npm"] = [*records_by_osv_ecosystem["npm"], *_mastra_malware_records()]
     return build_bundle_from_records(
         records_by_osv_ecosystem, now=now, ttl_days=ttl_days, stats=stats
     )
+
+
+def _mastra_malware_records() -> list[dict[str, Any]]:
+    incident = json.loads(MASTRA_INCIDENT_RECORDS.read_text())
+    return [
+        {
+            "id": advisory_id,
+            "summary": "JFrog confirmed this release was affected by the June 2026 Mastra npm compromise.",
+            "database_specific": {"malicious": True},
+            "affected": [{"package": {"ecosystem": "npm", "name": name}, "versions": [version]}],
+            "references": incident["references"],
+        }
+        for name, version, advisory_id in incident["affected"]
+    ]
 
 
 def reusable_osv_datasets(

@@ -257,11 +257,15 @@ def npm_release(
     version: str,
     registry: str | None,
     config: fetch.ArtifactScanConfig,
+    *,
+    normalize_registry: bool = True,
 ) -> ReleaseFile:
     """Tarball, digest and publisher of one npm version, from the version document."""
     if not _NPM_NAME.fullmatch(name.lower()):
         raise ReleaseMetadataError("invalid npm package name")
-    base = npm_registry_base(registry)
+    base = (
+        registry.rstrip("/") if registry and not normalize_registry else npm_registry_base(registry)
+    )
     url = f"{base}/{quote(name, safe='@')}/{quote(version, safe='')}"
     document = _registry_document(url, config)
     if str(document.get("name", "")).lower() != name.lower():

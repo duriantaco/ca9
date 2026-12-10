@@ -7,17 +7,26 @@ import sys
 from pathlib import Path
 
 try:
-    from mcp.server.fastmcp import FastMCP
-except ImportError as exc:
-    FastMCP = None
-    _MCP_IMPORT_ERROR = exc
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:
+    try:
+        from mcp.server.fastmcp import FastMCP as _MCPServer
+    except ImportError as exc:
+        _MCPServer = None
+        _MCP_IMPORT_ERROR = exc
+    else:
+        _MCP_IMPORT_ERROR = None
 else:
     _MCP_IMPORT_ERROR = None
 
-if FastMCP is not None:
-    mcp = FastMCP(
+if _MCPServer is not None:
+    mcp = _MCPServer(
         "ca9",
-        instructions="CVE reachability analysis for Python projects",
+        instructions=(
+            "Local supply-chain defense: vet packages before install (slopsquatting, malware, "
+            "release age, provenance), diff npm/PyPI dependency upgrade behavior with code hunks, "
+            "audit AI agent/IDE/MCP configs and CI publish pipelines, and triage Python CVEs."
+        ),
     )
 else:
     mcp = None
@@ -215,7 +224,6 @@ def check_coverage_quality(
     from ca9.analysis.coverage_reader import (
         get_coverage_completeness,
         get_covered_files,
-        load_coverage,
     )
 
     repo, error = _resolve_repo(repo_path)
@@ -233,7 +241,11 @@ def check_coverage_quality(
             }
         )
 
-    coverage_data = load_coverage(cov_path)
+    coverage_data, error = _load_json_file(cov_path, f"coverage file {cov_path}")
+    if error:
+        return error
+    if not isinstance(coverage_data, dict):
+        return _json_error("Coverage file must contain a JSON object.", error_type="ValueError")
     pct = get_coverage_completeness(coverage_data)
     covered_files = get_covered_files(coverage_data)
 
@@ -242,18 +254,22 @@ def check_coverage_quality(
         recommendation = "Coverage file lacks totals — cannot assess quality."
     elif pct >= 80:
         trust_tier = "high"
-        recommendation = "Dynamic absence signals are highly reliable."
+        recommendation = (
+            "Overall test coverage is high. Note that strict mode keeps test non-execution "
+            "inconclusive unless dependency site-packages statements are explicitly measured."
+        )
     elif pct >= 50:
         trust_tier = "moderate"
         recommendation = (
-            "Dynamic absence signals are moderately reliable. Increase coverage for better results."
+            "Moderate repository coverage. Measure site-packages directly for dynamic reachability "
+            "evidence; strict mode treats unmeasured non-execution as inconclusive."
         )
     elif pct >= 30:
         trust_tier = "low"
-        recommendation = "Coverage is sparse. Dynamic absence signals have limited reliability."
+        recommendation = "Coverage is sparse. Dynamic execution signals have limited scope."
     else:
         trust_tier = "very_low"
-        recommendation = "Coverage is very sparse. Dynamic absence signals are almost meaningless."
+        recommendation = "Coverage is very sparse. Dynamic execution signals are minimal."
 
     return _json_response(
         {
@@ -271,37 +287,47 @@ def explain_verdict(
     vuln_id: str,
     package_name: str,
     repo_path: str = ".",
+    coverage_path: str | None = None,
     proof_standard: str = "strict",
 ) -> str:
     from ca9.engine import analyze
     from ca9.report import report_to_dict
-    from ca9.scanner import get_installed_packages, query_osv_batch
+    from ca9.scanner import scan_repository
 
     repo, error = _resolve_repo(repo_path)
     if error:
         return error
 
-    cov_path, error = _resolve_coverage_path(repo, coverage_path=None)
+    cov_path, error = _resolve_coverage_path(repo, coverage_path=coverage_path)
     if error:
         return error
 
-    packages = get_installed_packages()
     try:
-        vulnerabilities = query_osv_batch(packages)
+        vulnerabilities, inventory = scan_repository(repo)
     except (ConnectionError, ValueError) as exc:
         return _json_error(str(exc), error_type=type(exc).__name__)
 
+    target_id = vuln_id.strip()
+    target_pkg = package_name.strip().lower()
     matching = [
         v
         for v in vulnerabilities
-        if v.id == vuln_id or v.package_name.lower() == package_name.lower()
+        if (v.id == target_id or target_id in (v.aliases or ()))
+        and (not target_pkg or v.package_name.lower() == target_pkg)
     ]
 
     if not matching:
+        pkg_vulns = [
+            v.id for v in vulnerabilities if target_pkg and v.package_name.lower() == target_pkg
+        ]
         return _json_response(
             {
                 "error": f"No vulnerability found matching id='{vuln_id}' and package='{package_name}'.",
                 "hint": "Run scan_dependencies first to see all known vulnerabilities.",
+                "packages_scanned": len(inventory.packages),
+                "inventory_warnings": list(inventory.warnings),
+                "scan_coverage": inventory.coverage().to_dict(),
+                "package_vulnerabilities": pkg_vulns,
             }
         )
 
@@ -315,11 +341,8 @@ def explain_verdict(
     data = report_to_dict(report)
 
     for result in data.get("results", []):
-        if result["id"] == vuln_id:
+        if result["id"] == target_id or target_id in (result.get("aliases") or ()):
             return _json_response(result)
-
-    if data.get("results"):
-        return _json_response(data["results"][0])
 
     return _json_response({"error": "Analysis produced no results for the given vulnerability."})
 
@@ -642,6 +665,225 @@ def ingest_sarif(
     return evidence_report_to_json(report)
 
 
+@_tool()
+def vet_package(
+    ecosystem: str,
+    name: str,
+    version: str | None = None,
+    min_age_hours: int = 24,
+    offline: bool = False,
+) -> str:
+    """Vet an npm or PyPI package before installing (malware, Sentinel, slopsquatting, age, provenance)."""
+    from ca9 import api
+    from ca9.guard.evaluator import evaluate_package
+
+    eco = ecosystem.strip().lower()
+    if eco not in {"pypi", "npm"}:
+        return _json_error("ecosystem must be 'pypi' or 'npm'", error_type="ValueError")
+    clean_name = name.strip() if isinstance(name, str) else ""
+    if not clean_name:
+        return _json_error("name must be a non-empty package name", error_type="ValueError")
+    clean_version = version.strip() if isinstance(version, str) and version.strip() else None
+
+    try:
+        report = evaluate_package(
+            eco,
+            clean_name,
+            clean_version,
+            offline=offline,
+            min_age_hours=max(0, int(min_age_hours)),
+        )
+    except Exception as exc:
+        return _json_error(f"Package vetting failed: {exc}", error_type=type(exc).__name__)
+
+    payload = report.to_dict()
+    if clean_version and not offline:
+        try:
+            provenance = api.check_provenance(eco, clean_name, clean_version)
+        except Exception as exc:
+            provenance = {"status": "unknown", "reason": f"provenance check failed: {exc}"}
+        payload["provenance"] = provenance
+        if provenance.get("status") == "regressed":
+            reason = str(
+                provenance.get("reason") or f"{clean_name} {clean_version} lost publish provenance."
+            )
+            payload["findings"].append(
+                {
+                    "action": "block",
+                    "code": "provenance_regression",
+                    "target": f"{eco}:{clean_name}@{clean_version}",
+                    "reason": reason,
+                    "remediation": (
+                        "Verify why publish provenance dropped before installing this release."
+                    ),
+                    "evidence": dict(provenance.get("evidence") or {}),
+                }
+            )
+            payload["decision"] = "block"
+            payload["reason"] = (
+                f"[provenance_regression] {eco}:{clean_name}@{clean_version}: {reason}"
+            )
+    return _json_response(payload)
+
+
+@_tool()
+def review_dependency_upgrade(
+    ecosystem: str,
+    name: str,
+    new_version: str,
+    old_version: str | None = None,
+    context_lines: int = 15,
+    identity_diff_bytes: int = 50_000,
+) -> str:
+    """Diff old and new npm/PyPI package artifacts statically and return behavioral deltas + sanitized code hunks."""
+    from ca9 import api
+
+    eco = ecosystem.strip().lower()
+    if eco not in {"pypi", "npm"}:
+        return _json_error("ecosystem must be 'pypi' or 'npm'", error_type="ValueError")
+    clean_name = name.strip() if isinstance(name, str) else ""
+    clean_new = new_version.strip() if isinstance(new_version, str) else ""
+    if not clean_name or not clean_new:
+        return _json_error(
+            "name and new_version must be non-empty strings", error_type="ValueError"
+        )
+    try:
+        ctx_lines = max(0, min(int(context_lines), 200))
+        id_bytes = max(0, min(int(identity_diff_bytes), 200_000))
+    except (TypeError, ValueError) as exc:
+        return _json_error(f"Invalid numeric option: {exc}", error_type="ValueError")
+
+    pair: dict[str, object] = {
+        "ecosystem": eco,
+        "name": clean_name,
+        "old": old_version.strip()
+        if isinstance(old_version, str) and old_version.strip()
+        else None,
+        "new": clean_new,
+    }
+    if pair["old"] is None:
+        pair["added"] = True
+    try:
+        report = api.review_upgrades(
+            [pair],
+            options={
+                "context_lines": ctx_lines,
+                "identity_diff_bytes": id_bytes,
+            },
+        )
+    except Exception as exc:
+        return _json_error(f"Upgrade review failed: {exc}", error_type=type(exc).__name__)
+    return _json_response(report)
+
+
+@_tool()
+def review_pr_supply_chain(
+    repo_path: str = ".",
+    base_ref: str = "HEAD",
+    head_ref: str | None = None,
+    offline: bool = False,
+    format: str = "json",
+) -> str:
+    """Run the 4-surface PR supply-chain diff (dependency upgrades, hardening regressions, agent configs, CI publish jobs)."""
+    from ca9.review.pr_diff import review_git_diff
+    from ca9.review.pr_render import write_pr_json, write_pr_markdown
+
+    repo, error = _resolve_repo(repo_path)
+    if error:
+        return error
+    if format not in ("json", "markdown"):
+        return _json_error("Unsupported format. Use 'json' or 'markdown'.", error_type="ValueError")
+
+    clean_base = base_ref.strip() if isinstance(base_ref, str) else ""
+    clean_head = head_ref.strip() if isinstance(head_ref, str) and head_ref.strip() else None
+    use_merge_base = False
+    if clean_head is None and "..." in clean_base:
+        left, right = clean_base.split("...", 1)
+        clean_base = left.strip()
+        clean_head = right.strip() or None
+        use_merge_base = True
+    elif clean_head is None and ".." in clean_base:
+        left, right = clean_base.split("..", 1)
+        clean_base = left.strip()
+        clean_head = right.strip() or None
+
+    if not clean_base:
+        return _json_error("base_ref must be a non-empty Git ref.", error_type="ValueError")
+
+    try:
+        report = review_git_diff(
+            repo,
+            base_ref=clean_base,
+            head_ref=clean_head,
+            use_merge_base=use_merge_base,
+            offline=offline,
+        )
+    except Exception as exc:
+        hint = (
+            "Ensure the repository has at least one commit and the base ref is fetched locally."
+            if "Git ref not found" in str(exc)
+            else None
+        )
+        return _json_error(
+            str(exc),
+            error_type=type(exc).__name__,
+            **({"hint": hint} if hint else {}),
+        )
+    return write_pr_markdown(report) if format == "markdown" else write_pr_json(report)
+
+
+@_tool()
+def audit_agent_configs(repo_path: str = ".") -> str:
+    """Scan committed AI agent, IDE, and MCP config files (.claude, .cursor, .codex, .vscode, .mcp.json) for risks."""
+    from ca9 import api
+
+    repo, error = _resolve_repo(repo_path)
+    if error:
+        return error
+    return _json_response(api.agent_config(repo))
+
+
+@_tool()
+def audit_repo_trust(
+    repo_path: str = ".",
+    scan_workflows: bool = True,
+    scan_agent_configs: bool = True,
+) -> str:
+    """Audit repository supply-chain posture: installs, feed malware/Sentinel, CI publish jobs, agent configs, and hardening."""
+    from ca9.package_policy import load_effective_package_policy
+    from ca9.protect import build_protect_report
+
+    repo, error = _resolve_repo(repo_path)
+    if error:
+        return error
+    try:
+        policy = load_effective_package_policy(cwd=repo)
+        report = build_protect_report(
+            repo,
+            policy,
+            scan_workflows=scan_workflows,
+            scan_agent_configs=scan_agent_configs,
+        )
+    except Exception as exc:
+        return _json_error(str(exc), error_type=type(exc).__name__)
+    return _json_response(report.to_dict())
+
+
+@_tool()
+def pin_mcp_server(
+    command: str,
+    args: list[str] | None = None,
+    version: str | None = None,
+) -> str:
+    """Parse an MCP server launch command (npx, uvx, docker, etc.) and return its pinned argv when version is supplied."""
+    from ca9 import api
+
+    parsed = api.parse_mcp_server(command, args, version=version)
+    if parsed is None:
+        return _json_error("Could not parse MCP server launch command.", error_type="ValueError")
+    return _json_response(parsed)
+
+
 def main():
     if mcp is None:
         print(
@@ -653,7 +895,7 @@ def main():
         raise SystemExit(1)
 
     transport = os.environ.get("MCP_TRANSPORT", "stdio")
-    if transport == "sse":
-        mcp.run(transport="sse")
+    if transport in {"sse", "streamable-http"}:
+        mcp.run(transport=transport)
     else:
         mcp.run(transport="stdio")

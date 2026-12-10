@@ -22,6 +22,8 @@ def _github_identifier_values(advisory: dict) -> list[str]:
 
 
 class DependabotParser:
+    source_name = "dependabot"
+
     def can_parse(self, data: Any) -> bool:
         if not isinstance(data, list) or not data:
             return False

@@ -517,3 +517,102 @@ class TestSARIF:
         fp1 = data["runs"][0]["results"][0]["fingerprints"]["ca9/v1"]
         fp2 = data["runs"][0]["results"][1]["fingerprints"]["ca9/v1"]
         assert fp1 == fp2
+
+
+class TestTriageFunnel:
+    def test_triage_funnel_tracks_input_source_and_evidence_gaps(self):
+        import io
+
+        from ca9.policy import apply_policy
+        from ca9.report import build_triage_funnel, write_table
+
+        report = Report(
+            results=[
+                VerdictResult(
+                    vulnerability=_vuln(vid="CVE-1", pkg="requests"),
+                    verdict=Verdict.REACHABLE,
+                    reason="imported and called",
+                ),
+                VerdictResult(
+                    vulnerability=_vuln(vid="CVE-2", pkg="unused-pkg"),
+                    verdict=Verdict.UNREACHABLE_STATIC,
+                    reason="not imported",
+                ),
+                VerdictResult(
+                    vulnerability=_vuln(vid="CVE-3", pkg="pyyaml"),
+                    verdict=Verdict.INCONCLUSIVE,
+                    reason="imported, no coverage",
+                    evidence=Evidence(package_imported=True, coverage_seen=None),
+                ),
+                VerdictResult(
+                    vulnerability=_vuln(vid="CVE-4", pkg="mystery-pkg"),
+                    verdict=Verdict.INCONCLUSIVE,
+                    reason="guessed import name",
+                    evidence=Evidence(unproven_import_mappings=("mystery-pkg",)),
+                ),
+                VerdictResult(
+                    vulnerability=Vulnerability(
+                        id="CVE-5",
+                        package_name="lodash",
+                        package_version="4.17.20",
+                        severity="high",
+                        title="proto",
+                        ecosystem="npm",
+                    ),
+                    verdict=Verdict.INCONCLUSIVE,
+                    reason="ca9 reachability analysis currently supports Python/PyPI packages; npm package reachability was not evaluated",
+                ),
+            ],
+            repo_path=".",
+            proof_standard="strict",
+            input_source="snyk",
+        )
+
+        # Policy preserves input_source
+        after_policy = apply_policy(report)
+        assert after_policy.input_source == "snyk"
+
+        funnel = build_triage_funnel(after_policy)
+        assert funnel["input_source"] == "snyk"
+        assert funnel["input_alerts"] == 5
+        assert funnel["reachable"] == 1
+        assert funnel["unreachable"] == 1
+        assert funnel["unreachable_static"] == 1
+        assert funnel["unreachable_dynamic"] == 0
+        assert funnel["inconclusive"] == 3
+        assert funnel["suppressed_pct"] == 20
+        assert funnel["evidence_gaps"] == {
+            "missing_coverage": 1,
+            "non_python_ecosystem": 1,
+            "unproven_import_name": 1,
+        }
+
+        buf = io.StringIO()
+        table = write_table(after_policy, output=buf)
+        assert "Triage funnel (Snyk -> ca9 strict):" in table
+        assert "Input alerts:   5" in table
+        assert "Suppressed:     1  (20% — provably unreachable)" in table
+        assert "Why ca9 did not suppress inconclusive findings:" in table
+        assert "pass --coverage coverage.json" in table
+        assert "guessed import name" in table
+        assert "non-Python package" in table
+
+        md = write_markdown(after_policy)
+        assert "Input source: `Snyk`" in md
+        assert "## Triage Funnel (Snyk -> ca9 `strict`)" in md
+        assert "## Evidence Gaps (Why Inconclusive)" in md
+
+        html_out = write_html(after_policy)
+        assert "Input source:" in html_out
+        assert "Evidence Gaps (Why Inconclusive)" in html_out
+
+        payload = json.loads(write_json(after_policy))
+        assert payload["input_source"] == "snyk"
+        assert payload["triage_funnel"]["suppressed_pct"] == 20
+        assert payload["summary"] == {
+            "total": 5,
+            "reachable": 1,
+            "unreachable": 1,
+            "inconclusive": 3,
+            "ignored": 0,
+        }

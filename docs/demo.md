@@ -43,22 +43,21 @@ source .venv/bin/activate
 ca9 scan --repo . --coverage coverage.json --verbose
 ```
 
-### Expected reachability results
+### What the demo shows (strict vs. balanced)
 
-The demo typically finds ~61 CVEs across the pinned demo dependency inventory:
+Because OSV advisories change over time and ca9's default `strict` proof standard refuses to treat test non-execution as proof of unreachability, verdict counts depend on both live advisories and proof mode:
 
-- **~36 unreachable** (59%) — packages not imported or code not executed
-- **~25 reachable** — vulnerable code paths that are actually used
-- **0 inconclusive** — coverage data eliminates all ambiguity
+- **Default `--proof-standard strict`:** Flags actively executed vulnerable paths as `REACHABLE`, suppresses provably unimported or unaffected-version packages as `UNREACHABLE (static)`, and keeps imported packages whose vulnerable lines were not executed in tests as `INCONCLUSIVE` — printing the exact evidence gaps at the bottom of the report.
+- **Exploratory `--proof-standard balanced`:** Adds scoped `UNREACHABLE (dynamic)` heuristics where the coverage report provides explicit statement evidence for the affected files and zero executions were observed.
 
-This demonstrates ca9's core value: **nearly 60% of flagged CVEs are noise** that you can safely deprioritize.
+See [Proof Standards](guide/proof-standards.md) and [Benchmarks](benchmarks.md) for pinned, reproducible triage numbers.
 
 ### Key takeaways
 
-1. **Static analysis alone** catches packages that are never imported (e.g., a transitive dependency of Django that your app doesn't use)
-2. **Dynamic analysis** catches packages that are imported but whose vulnerable submodules are never called
-3. **Submodule precision** matters — a package may be imported, but the specific vulnerable function may not be reachable
-4. **Coverage quality** directly impacts verdict accuracy — better test coverage means fewer INCONCLUSIVE results
+1. **Static analysis alone** suppresses packages that are provably unimported (backed by installed package metadata or curated import mappings, with no indirect-use signals).
+2. **Dynamic coverage** confirms which imported packages and vulnerable API call sites actually execute (`REACHABLE`) vs. remain unexecuted.
+3. **Honest evidence gaps** — when ca9 cannot prove absence, it reports `INCONCLUSIVE` and summarizes why (missing coverage measurement, guessed import names, or strict test non-execution) rather than silently hiding potential risk.
+4. **No guesswork in CI** — use `--proof-standard strict` for CI gates and `--proof-standard balanced` when exploring dynamic coverage locally.
 
 ## Supply-Chain Vetting Demo
 

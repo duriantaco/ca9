@@ -6,10 +6,21 @@ import binascii
 import json
 import posixpath
 import re
+import warnings
+from collections import Counter, deque
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
+from ca9.analyzers.js_flow import SecretFlow, find_secret_flow, mask_javascript
+from ca9.analyzers.npm_process import local_process_script_paths
+from ca9.analyzers.npm_runtime import (
+    is_typescript_source,
+    local_runtime_module_paths,
+    manifest_typescript_paths,
+    omitted_from_declared_files,
+)
 from ca9.artifacts.model import ArtifactFile, ArtifactSnapshot
 from ca9.core.models import Evidence, Finding, RiskSignal, SourceEvidence
 
@@ -17,6 +28,15 @@ MAX_TEXT_BYTES = 2 * 1024 * 1024
 # Oversized files are reported as uninspected, but their first and last bytes
 # are still scanned with text rules: bundled loaders often sit at either end.
 OVERSIZE_SCAN_BYTES = 1024 * 1024
+# Per archive budgets for following npm lifecycle imports and scanning large targets.
+_LARGE_NPM_HOOK_SCAN_BYTES = 8 * 1024 * 1024
+_NPM_HOOK_GRAPH_SCAN_BYTES = 2 * 1024 * 1024
+_NPM_HOOK_GRAPH_MAX_FILES = 128
+_NPM_OBFUSCATION_SAMPLE_BYTES = 128 * 1024
+_NPM_OBFUSCATION_LOOKUP_RE = re.compile(r"\b(_0x[0-9a-fA-F]{4,8})\s*\(\s*0x[0-9a-fA-F]+\b")
+_NPM_OBFUSCATION_TABLE_RE = re.compile(
+    r"""\b_0x[0-9a-fA-F]{4,8}\s*=\s*\[\s*(?:'\s*'|"\s*")\s*,\s*(?:'\s*'|"\s*")"""
+)
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3, "unknown": 4}
 _CODE_SUFFIXES = (".py", ".pth", ".js", ".cjs", ".mjs", ".sh")
 _NATIVE_SUFFIXES = (".node", ".so", ".dylib", ".dll", ".exe")
@@ -79,6 +99,10 @@ NPM_SCRIPT_EXEC_RE = re.compile(
     r"\$\(|`|>\s*/dev/|\b(?:nc|ncat)(?=\s|$)",
     re.I,
 )
+_NPM_GLOBAL_OPTIONS = frozenset({"-g", "--global", "--global=true"})
+_NPM_LATEST_PACKAGE_RE = re.compile(
+    r"(?P<name>(?:@[a-z0-9][a-z0-9._-]*/)?[a-z0-9][a-z0-9._-]*)(?:@latest)?"
+)
 # JavaScript identifiers are case-sensitive, and patterns that open with a
 # literal let the regex engine skip ahead quickly in multi-megabyte bundles.
 # Process sinks are child_process calls; RegExp.prototype.exec is ".exec(".
@@ -108,6 +132,25 @@ _JS_SINK_WRAPS_DECODE_RE = re.compile(
     r"(?:Buffer\.from\s*\([^)]*?,\s*['\"](?:base64|hex)['\"]|atob\s*\(|"
     r"String\.fromCharCode\s*\()"
 )
+_JS_FUNCTION_STRING_RE = re.compile(r"(?<![\w$.])new\s+Function\s*\(\s*(?=['\"])")
+_JS_FUNCTION_INVOKED_RE = re.compile(r"\s{0,80}\(")
+# Look for a computed global binding of the CommonJS loader only when a long
+# horizontal gap after executable code conceals it. Ignore literal and comment
+# text before looking for either the gap or the binding.
+_JS_OFFSCREEN_PADDING = " " * 512
+_JS_OFFSCREEN_LOADER_TOKENS_RE = re.compile(
+    r"//[^\r\n\u2028\u2029]*|/\*[\s\S]*?(?:\*/|\Z)|"
+    r"'(?:[^'\\\r\n]|\\[\s\S])*'|"
+    r'"(?:[^"\\\r\n]|\\[\s\S])*"|'
+    r"(?P<template>`(?:[^`\\]|\\[\s\S])*`)|"
+    r"/(?![/*])(?:\\[^\r\n]|\[(?:\\[^\r\n]|[^\]\\\r\n])*\]|[^/\\\[\r\n])+"
+    r"(?P<regexp_end>/)[a-z]*|"
+    r"(?P<padding>(?<=[^;\s]); {512,})|"
+    r"(?P<loader>(?<![\w$.])global(?:This)?[ \t]*\[[ \t]*"
+    r"(?P<key_quote>['\"])[A-Za-z_$][A-Za-z0-9_$]*(?P=key_quote)[ \t]*\]"
+    r"[ \t]*=[ \t]*require[ \t]*(?=;))"
+)
+_JS_LINE_BREAK_RE = re.compile(r"[\r\n\u2028\u2029]")
 _JS_MODULE_LOAD = r"(?:\brequire|getBuiltinModule['\"`\]]*)\s*\(\s*['\"`](?:node:)?"
 _JS_PROCESS_RE = re.compile(
     _JS_MODULE_LOAD + r"child_process['\"`]\s*\)|"
@@ -154,6 +197,21 @@ _JS_HARVEST_RULES = tuple(
         (("readFileSync",), r"readFileSync\([^)\n]{0,200}?['\"`][^'\"`\n]*[/\\]?\.env['\"`]"),
     )
 )
+# Match the local credential binding and its subsequent wallet use outside literals/comments.
+_JS_WALLET_CREDENTIAL_TOKENS = re.compile(
+    r"/\*[^*]*(?:\*(?!/)[^*]*)*(?:\*/|\Z)|//[^\r\n]*|"
+    r"'(?:[^'\\]|\\[\s\S])*'|\"(?:[^\"\\]|\\[\s\S])*\"|`(?:[^`\\]|\\[\s\S])*`|"
+    r"\b(?:const|let)\s+(?P<seed>[A-Za-z_$][\w$]{0,63})\s*=\s*"
+    r"(?:(?:[\w$]+\s*\.\s*){0,3}generateSeed|"
+    r"\(\s*0\s*,\s*(?:[\w$]+\s*\.\s*){1,3}generateSeed\s*\))\s*\(|"
+    r"\.\s*(?P<wallet_use>fromSeed|deriveKeypair)\s*\("
+)
+_JS_FETCH_AFTER_BINDING_RE = re.compile(r"\s*;\s*(?P<fetch>fetch)\s*\(")
+_JS_LITERAL_HTTP_DESTINATION_RE = re.compile(r"https?://[A-Za-z0-9]")
+_JS_OBJECT_KEY_RE = re.compile(r"[A-Za-z_$][\w$]*")
+_JS_STANDARD_AUTH_HEADERS = frozenset(
+    {"authorization", "proxy-authorization", "cookie", "x-api-key"}
+)
 _JS_REQUIRE_CALL_RE = re.compile(r"(?:require|import)\s*\(")
 # Statements that can build a module name: concatenation, joined arrays,
 # character codes, or escaped literals. Used for review evidence.
@@ -188,6 +246,14 @@ _JS_ESCAPE_RE = re.compile(
 _NPM_HOOK_SCRIPT_RE = re.compile(
     r"(?:^|&&|\|\||;)\s*(?:node|bun|deno\s+run)\s+(?:--?[\w-]+(?:=\S*)?\s+)*"
     r"((?:\./)?[\w@][\w@./-]*)"
+)
+_NPM_INLINE_LOCAL_REQUIRE_RE = re.compile(
+    r'[ \t]*node[ \t]+(?:-e|--eval)[ \t]+"[ \t]*'
+    r"(?P<guard>try[ \t]*\{[ \t]*)?"
+    r"require[ \t]*\([ \t]*'\./(?P<target>[A-Za-z0-9_@-][A-Za-z0-9_@.-]*)'[ \t]*\)"
+    r"[ \t]*;?[ \t]*"
+    r"(?(guard)\}[ \t]*catch[ \t]*\([ \t]*[A-Za-z_][A-Za-z0-9_]*[ \t]*\)[ \t]*\{[ \t]*\})"
+    r'[ \t]*"[ \t]*'
 )
 _JS_DOWNLOAD_RE = re.compile(
     r"\bhttps?\.(?:get|request)\s*\(|\bfetch\s*\(|\baxios\b|\bgot\s*\(|XMLHttpRequest|"
@@ -628,6 +694,14 @@ _NPM_INSTALL_EXEC_RULE = PackageCodeRule(
     confidence="medium",
     description="install-time scripts that fetch or execute code are a primary supply-chain attack vector",
 )
+_NPM_GLOBAL_INSTALL_RULE = PackageCodeRule(
+    id="npm-install-unpinned-global-package",
+    title="npm install hook installs an undeclared global package at latest",
+    severity="high",
+    action="block",
+    confidence="high",
+    description="the lifecycle hook selects a mutable registry version and installs it outside the dependency graph",
+)
 _NPM_INSTALL_DOWNLOADER_RULE = PackageCodeRule(
     id="npm-install-script-downloader",
     title="npm install script runs a bundled downloader",
@@ -639,6 +713,17 @@ _NPM_INSTALL_DOWNLOADER_RULE = PackageCodeRule(
         "or installs another runtime"
     ),
 )
+_NPM_UNDECLARED_OBFUSCATED_INSTALL_RULE = PackageCodeRule(
+    id="npm-install-undeclared-obfuscated-code",
+    title="npm lifecycle hook launches obfuscated code omitted from declared package files",
+    severity="high",
+    action="block",
+    confidence="high",
+    description=(
+        "the install hook launches a heavily obfuscated bundled script, and both the "
+        "hook entry point and the bundled script are outside the declared files list"
+    ),
+)
 _NPM_ENCODED_RULE = PackageCodeRule(
     id="npm-encoded-execution",
     title="npm package decodes and executes an encoded payload",
@@ -647,13 +732,24 @@ _NPM_ENCODED_RULE = PackageCodeRule(
     confidence="medium",
     description="decoding base64/hex into eval, Function, or child_process is a common loader pattern",
 )
+_NPM_CONCEALED_LOADER_RULE = PackageCodeRule(
+    id="npm-concealed-module-loader",
+    title="npm package conceals a global CommonJS loader binding",
+    severity="high",
+    action="block",
+    confidence="medium",
+    description=(
+        "a long gap after a JavaScript statement hides an assignment of the CommonJS "
+        "module loader to a computed property on the global object"
+    ),
+)
 _NPM_OBFUSCATED_REQUIRE_RULE = PackageCodeRule(
     id="npm-obfuscated-require",
     title="npm package hides a sensitive module load",
     severity="high",
     action="block",
     confidence="medium",
-    description="building a module name such as child_process at runtime hides process or network access",
+    description="building a module name at runtime can conceal filesystem, process, or network access",
 )
 _NPM_CREDENTIAL_EXFIL_RULE = PackageCodeRule(
     id="npm-credential-exfiltration",
@@ -662,8 +758,20 @@ _NPM_CREDENTIAL_EXFIL_RULE = PackageCodeRule(
     action="block",
     confidence="medium",
     description=(
-        "dumping process.env or reading credential stores near outbound network or process "
-        "execution is a common exfiltration pattern"
+        "dumping process.env or reading credential stores near network or process activity, "
+        "or sending raw wallet seed material, can expose credentials"
+    ),
+)
+_NPM_CREDENTIAL_FLOW_RULE = PackageCodeRule(
+    id="npm-credential-network-flow",
+    title="npm package code sends credentials or private keys to the network",
+    severity="high",
+    action="block",
+    confidence="high",
+    description=(
+        "credential files, credential commands, CI/publish tokens, the whole process.env, "
+        "or wallet key material flow unchanged into an outbound request outside its "
+        "authentication fields"
     ),
 )
 _NPM_WALLET_HIJACK_RULE = PackageCodeRule(
@@ -686,15 +794,34 @@ _NPM_NATIVE_BINARY_RULE = PackageCodeRule(
     confidence="high",
     description="native binaries cannot be inspected by static source rules",
 )
+_PYTHON_DISGUISED_NATIVE_RULE = PackageCodeRule(
+    id="python-disguised-native-binary",
+    title="Python package ships a native binary with a Python source filename",
+    severity="high",
+    action="block",
+    confidence="high",
+    description="the file contains a native executable image instead of Python source",
+)
 
 
 def analyze_package_snapshots(snapshots: tuple[ArtifactSnapshot, ...]) -> list[Finding]:
     findings: list[Finding] = []
     for snapshot in snapshots:
+        first_finding = len(findings)
         npm = _is_npm_snapshot(snapshot)
+        python = snapshot.package.ecosystem.lower() == "pypi"
+        typescript_paths: set[str] = set()
+        if npm and any(is_typescript_source(file.relative_path) for file in snapshot.files):
+            by_path = {file.relative_path: file for file in snapshot.files}
+            typescript_paths, _ = manifest_typescript_paths(
+                set(by_path), lambda path, by_path=by_path: _read_text_file(by_path[path])
+            )
         native_files: list[ArtifactFile] = []
+        npm_hook_roots: dict[str, ArtifactFile] = {}
         for file in snapshot.files:
-            if npm and file.relative_path.lower().endswith(_NATIVE_SUFFIXES):
+            path = file.relative_path.lower()
+            typescript = file.relative_path in typescript_paths
+            if npm and path.endswith(_NATIVE_SUFFIXES):
                 native_files.append(file)
                 continue
             raw = _read_bytes(file, OVERSIZE_SCAN_BYTES if file.size > MAX_TEXT_BYTES else None)
@@ -703,13 +830,33 @@ def analyze_package_snapshots(snapshots: tuple[ArtifactSnapshot, ...]) -> list[F
             if npm and _is_native_binary(raw):
                 native_files.append(file)
                 continue
+            if python and path.endswith((".py", ".pth")) and _is_disguised_native(raw):
+                findings.append(_finding(snapshot, file, "", _PYTHON_DISGUISED_NATIVE_RULE, 0))
+                continue
             if file.size > MAX_TEXT_BYTES:
-                findings.extend(_analyze_oversized_file(snapshot, file))
+                findings.extend(_analyze_oversized_file(snapshot, file, typescript=typescript))
                 continue
             text = _decode_text(raw)
             if text is None:
                 continue
-            findings.extend(_analyze_file(snapshot, file, text))
+            findings.extend(
+                _analyze_file(
+                    snapshot, file, text, npm_hook_roots=npm_hook_roots, typescript=typescript
+                )
+            )
+        if npm_hook_roots:
+            flagged = {
+                finding.metadata["file_path"]
+                for finding in findings[first_finding:]
+                if finding.signal_type == _NPM_CREDENTIAL_EXFIL_RULE.id
+            }
+            scripts, launches = _large_npm_hook_targets(snapshot, npm_hook_roots)
+            findings.extend(_analyze_obfuscated_npm_launches(snapshot, launches))
+            findings.extend(
+                _analyze_large_npm_hooks(
+                    snapshot, (script for script in scripts if script.relative_path not in flagged)
+                )
+            )
         if native_files:
             findings.append(
                 _finding(
@@ -731,6 +878,9 @@ def _analyze_file(
     snapshot: ArtifactSnapshot,
     file: ArtifactFile,
     text: str,
+    *,
+    npm_hook_roots: dict[str, ArtifactFile] | None = None,
+    typescript: bool = False,
 ) -> list[Finding]:
     findings: list[Finding] = []
     lower_path = file.relative_path.lower()
@@ -742,9 +892,9 @@ def _analyze_file(
         findings.extend(_analyze_python(snapshot, file, text, PurePosixPath(lower_path).name))
 
     if _is_npm_snapshot(snapshot) and lower_path.endswith("package.json"):
-        findings.extend(_analyze_npm_manifest(snapshot, file, text))
+        findings.extend(_analyze_npm_manifest(snapshot, file, text, npm_hook_roots))
 
-    if _is_npm_snapshot(snapshot) and lower_path.endswith((".js", ".cjs", ".mjs")):
+    if _is_npm_snapshot(snapshot) and (typescript or lower_path.endswith((".js", ".cjs", ".mjs"))):
         findings.extend(_analyze_npm_script(snapshot, file, text))
 
     return findings
@@ -846,9 +996,23 @@ def _is_native_binary(raw: bytes) -> bool:
     return raw.startswith(_NATIVE_MAGIC) and b"\x00" in raw[:4096]
 
 
-def _analyze_oversized_file(snapshot: ArtifactSnapshot, file: ArtifactFile) -> list[Finding]:
+def _is_disguised_native(raw: bytes) -> bool:
+    if not _is_native_binary(raw):
+        return False
+    if not raw.startswith(b"MZ"):
+        return True
+    # MZ alone is an ambiguous prefix. Require the PE signature at its declared offset.
+    if len(raw) < 64:
+        return False
+    offset = int.from_bytes(raw[60:64], "little")
+    return offset >= 64 and raw[offset : offset + 4] == b"PE\x00\x00"
+
+
+def _analyze_oversized_file(
+    snapshot: ArtifactSnapshot, file: ArtifactFile, *, typescript: bool = False
+) -> list[Finding]:
     lower_path = file.relative_path.lower()
-    if not lower_path.endswith(_CODE_SUFFIXES):
+    if not (typescript or lower_path.endswith(_CODE_SUFFIXES)):
         return []
     findings = [
         _finding(
@@ -872,7 +1036,9 @@ def _analyze_oversized_file(snapshot: ArtifactSnapshot, file: ArtifactFile) -> l
         if not text:
             continue
         partial = {"partial_scan": window}
-        if _is_npm_snapshot(snapshot) and lower_path.endswith((".js", ".cjs", ".mjs")):
+        if _is_npm_snapshot(snapshot) and (
+            typescript or lower_path.endswith((".js", ".cjs", ".mjs"))
+        ):
             findings.extend(_analyze_npm_script(snapshot, file, text, partial))
         elif lower_path.endswith((".py", ".pth")):
             findings.extend(_analyze_python_text(snapshot, file, text, "", partial))
@@ -1227,6 +1393,104 @@ def _import_time_nodes(tree: ast.Module) -> set[int]:
     return found
 
 
+def _thread_constructors(tree: ast.Module) -> dict[str, tuple[int, bool]]:
+    """Explicit top-level threading imports, with their line and whether they bind a module."""
+    constructors: dict[str, tuple[int, bool]] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Import):
+            for imported in statement.names:
+                if imported.name == "threading":
+                    constructors[imported.asname or imported.name] = (statement.lineno, True)
+        elif (
+            isinstance(statement, ast.ImportFrom)
+            and statement.module == "threading"
+            and statement.level == 0
+        ):
+            for imported in statement.names:
+                if imported.name == "Thread":
+                    constructors[imported.asname or imported.name] = (statement.lineno, False)
+    return constructors
+
+
+def _module_binding_counts(
+    tree: ast.Module, import_time: set[int]
+) -> tuple[Counter[str], int | None]:
+    counts: Counter[str] = Counter()
+    first_wildcard: int | None = None
+    for node in ast.walk(tree):
+        if id(node) not in import_time:
+            continue
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            counts[node.name] += 1
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            counts.update(item.asname or item.name.split(".")[0] for item in node.names)
+            if isinstance(node, ast.ImportFrom) and any(item.name == "*" for item in node.names):
+                first_wildcard = (
+                    node.lineno if first_wildcard is None else min(first_wildcard, node.lineno)
+                )
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            counts[node.id] += 1
+        elif (
+            isinstance(node, ast.Attribute)
+            and node.attr in {"Thread", "start"}
+            and isinstance(node.value, ast.Name)
+            and isinstance(node.ctx, (ast.Store, ast.Del))
+        ):
+            counts[node.value.id] += 1
+        elif isinstance(node, ast.ExceptHandler) and node.name is not None:
+            counts[node.name] += 1
+    return counts, first_wildcard
+
+
+def _started_thread_nodes(tree: ast.Module, import_time: set[int]) -> set[int]:
+    """Bodies of local callbacks started directly by a module-level thread."""
+    constructors = _thread_constructors(tree)
+    if not constructors:
+        return set()
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    started: set[tuple[ast.FunctionDef, str, int]] = set()
+    for statement in tree.body:
+        if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+            continue
+        start = statement.value.func
+        if not isinstance(start, ast.Attribute) or start.attr != "start":
+            continue
+        worker = start.value
+        if not isinstance(worker, ast.Call):
+            continue
+        constructor = worker.func
+        member = isinstance(constructor, ast.Attribute)
+        if isinstance(constructor, ast.Attribute):
+            if constructor.attr != "Thread":
+                continue
+            constructor = constructor.value
+        if not isinstance(constructor, ast.Name):
+            continue
+        binding = constructors.get(constructor.id)
+        if binding is None or binding[0] >= worker.lineno or binding[1] != member:
+            continue
+        target = next((arg.value for arg in worker.keywords if arg.arg == "target"), None)
+        if not isinstance(target, ast.Name):
+            continue
+        callback = functions.get(target.id)
+        if callback is not None and not callback.decorator_list and callback.lineno < start.lineno:
+            started.add((callback, constructor.id, start.lineno))
+    if not started:
+        return set()
+
+    counts, first_wildcard = _module_binding_counts(tree, import_time)
+    callbacks = {
+        callback
+        for callback, constructor_name, start_line in started
+        if counts[callback.name] == counts[constructor_name] == 1
+        and (first_wildcard is None or start_line < first_wildcard)
+    }
+    found: set[int] = set()
+    for callback in callbacks:
+        found.update(_import_time_nodes(ast.Module(body=callback.body, type_ignores=[])))
+    return found
+
+
 def _is_main_guard(test: ast.expr) -> bool:
     if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
         return any(_is_main_guard(value) for value in test.values)
@@ -1250,7 +1514,9 @@ def _docstring_ids(tree: ast.Module) -> set[int]:
 
 def _parse_python(text: str) -> ast.Module | None:
     try:
-        return ast.parse(text)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            return ast.parse(text)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 
@@ -1268,12 +1534,16 @@ def _python_events(text: str, depth: int = 0) -> list[_PyEvent] | None:
 def _tree_events(tree: ast.Module, depth: int) -> list[_PyEvent]:
     ctx = _PyContext(tree)
     import_time = _import_time_nodes(tree)
+    started_threads = _started_thread_nodes(tree, import_time)
     docstrings = _docstring_ids(tree)
     events: list[_PyEvent] = []
 
     def add(kind: str, node: ast.AST, line: int | None = None) -> None:
         line = line if line is not None else getattr(node, "lineno", 1)
-        events.append(_PyEvent(kind, line, id(node) in import_time))
+        startup = id(node) in import_time or (
+            kind in {"process", "exec_risky"} and id(node) in started_threads
+        )
+        events.append(_PyEvent(kind, line, startup))
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -1601,6 +1871,7 @@ def _analyze_npm_manifest(
     snapshot: ArtifactSnapshot,
     file: ArtifactFile,
     text: str,
+    npm_hook_roots: dict[str, ArtifactFile] | None,
 ) -> list[Finding]:
     try:
         data = json.loads(text)
@@ -1618,13 +1889,75 @@ def _analyze_npm_manifest(
             continue
         offset = max(text.find(f'"{hook}"'), 0)
         if NPM_SCRIPT_EXEC_RE.search(command):
-            findings.append(_finding(snapshot, file, text, _NPM_INSTALL_EXEC_RULE, offset))
+            target = _inline_npm_require_target(snapshot, file, command)
+            extra = {"bundled_require_target": target} if target is not None else None
+            findings.append(_finding(snapshot, file, text, _NPM_INSTALL_EXEC_RULE, offset, extra))
+            continue
+        global_package = _npm_undeclared_global_install(command, data)
+        if global_package is not None:
+            findings.append(
+                _finding(
+                    snapshot,
+                    file,
+                    text,
+                    _NPM_GLOBAL_INSTALL_RULE,
+                    offset,
+                    {"hook": hook, "global_package": global_package},
+                )
+            )
             continue
         findings.append(_finding(snapshot, file, text, _NPM_INSTALL_HOOK_RULE, offset))
-        downloader = _install_hook_downloader(snapshot, file, hook, command)
+        downloader = _install_hook_downloader(snapshot, file, hook, command, npm_hook_roots)
         if downloader is not None:
             findings.append(downloader)
     return findings
+
+
+def _npm_undeclared_global_install(command: str, manifest: dict[str, Any]) -> str | None:
+    """Recognize a direct global installation of an undeclared registry package."""
+    words = re.split(r"[ \t]+", command.strip(" \t"), maxsplit=4)
+    if len(words) != 4 or words[0] != "npm" or words[1] not in {"install", "i"}:
+        return None
+    first, second = words[2:]
+    if first in _NPM_GLOBAL_OPTIONS:
+        specifier = second
+    elif second in _NPM_GLOBAL_OPTIONS:
+        specifier = first
+    else:
+        return None
+    match = _NPM_LATEST_PACKAGE_RE.fullmatch(specifier)
+    if match is None:
+        return None
+    name = match["name"]
+    if name == manifest.get("name") or any(
+        isinstance(manifest.get(field), (dict, list)) and name in manifest[field]
+        for field in (
+            "dependencies",
+            "devDependencies",
+            "optionalDependencies",
+            "peerDependencies",
+            "bundleDependencies",
+            "bundledDependencies",
+        )
+    ):
+        return None
+    return name
+
+
+def _inline_npm_require_target(
+    snapshot: ArtifactSnapshot, manifest: ArtifactFile, command: str
+) -> str | None:
+    """Locate a same-directory JavaScript target as additional evidence for the block."""
+    match = _NPM_INLINE_LOCAL_REQUIRE_RE.fullmatch(command)
+    if match is None:
+        return None
+    target = str(PurePosixPath(manifest.relative_path).with_name(match.group("target")))
+    paths = {file.relative_path for file in snapshot.files}
+    if target not in paths:
+        target += ".js"
+    if target in paths and target.endswith((".js", ".cjs", ".mjs")):
+        return target
+    return None
 
 
 def _install_hook_downloader(
@@ -1632,9 +1965,12 @@ def _install_hook_downloader(
     manifest: ArtifactFile,
     hook: str,
     command: str,
+    npm_hook_roots: dict[str, ArtifactFile] | None,
 ) -> Finding | None:
     files = {item.relative_path: item for item in snapshot.files}
     root = PurePosixPath(manifest.relative_path).parent
+    words = command.split(maxsplit=2)
+    direct_node = len(words) == 2 and words[0] == "node"
     for match in _NPM_HOOK_SCRIPT_RE.finditer(command):
         target = posixpath.normpath(str(root / match.group(1)))
         script = next(
@@ -1646,6 +1982,17 @@ def _install_hook_downloader(
             None,
         )
         if script is None:
+            continue
+        if (
+            npm_hook_roots is not None
+            and direct_node
+            and match.group().strip() == command.strip()
+            and ".." not in PurePosixPath(match.group(1)).parts
+            and script.relative_path == target
+            and script.relative_path.lower().endswith((".js", ".cjs", ".mjs"))
+        ):
+            npm_hook_roots[script.relative_path] = manifest
+        if script.size > MAX_TEXT_BYTES:
             continue
         text = _read_text_file(script)
         if text is None:
@@ -1670,6 +2017,194 @@ def _install_hook_downloader(
     return None
 
 
+@dataclass(frozen=True)
+class _NpmHookLaunch:
+    file: ArtifactFile
+    manifest: ArtifactFile
+    hook_path: str
+
+
+def _large_npm_hook_targets(
+    snapshot: ArtifactSnapshot, roots: dict[str, ArtifactFile]
+) -> tuple[list[ArtifactFile], list[_NpmHookLaunch]]:
+    """Collect large lifecycle files, prioritizing hooks and their module loads."""
+    files = {
+        file.relative_path: file
+        for file in snapshot.files
+        if file.relative_path.lower().endswith((".js", ".cjs", ".mjs"))
+    }
+    large = {path for path, file in files.items() if file.size > MAX_TEXT_BYTES}
+    targets = {path: files[path] for path in roots if path in large}
+    unseen_large = large.difference(roots)
+    if not unseen_large:
+        return list(targets.values()), []
+    available = set(files)
+    pending = deque(path for path in roots if path not in large)
+    seen = set(roots)
+    launches: dict[str, _NpmHookLaunch] = {}
+    remaining = _NPM_HOOK_GRAPH_SCAN_BYTES
+    inspected = 0
+    while pending and unseen_large and inspected < _NPM_HOOK_GRAPH_MAX_FILES:
+        parent = pending.popleft()
+        file = files[parent]
+        if file.size > remaining:
+            continue
+        inspected += 1
+        remaining -= file.size
+        text = _read_text_file(file)
+        if text is None:
+            continue
+        if parent in roots:
+            for path in local_process_script_paths(text, parent, available):
+                if path in large and path not in launches:
+                    launches[path] = _NpmHookLaunch(files[path], roots[parent], parent)
+        for path in local_runtime_module_paths(text, parent, available):
+            if path in seen:
+                continue
+            seen.add(path)
+            if path in unseen_large:
+                unseen_large.remove(path)
+                targets[path] = files[path]
+            else:
+                pending.append(path)
+    for path, launch in launches.items():
+        targets.setdefault(path, launch.file)
+    return list(targets.values()), list(launches.values())
+
+
+def _analyze_obfuscated_npm_launches(
+    snapshot: ArtifactSnapshot, launches: Iterable[_NpmHookLaunch]
+) -> list[Finding]:
+    """Inspect a bounded prefix of confirmed process-launched lifecycle code."""
+    remaining = _NPM_HOOK_GRAPH_SCAN_BYTES
+    findings = []
+    for launch in launches:
+        if remaining < _NPM_OBFUSCATION_SAMPLE_BYTES:
+            break
+        manifest_path = PurePosixPath(launch.manifest.relative_path)
+        root = manifest_path.parent
+        paths = (PurePosixPath(launch.hook_path), PurePosixPath(launch.file.relative_path))
+        if (
+            manifest_path.name != "package.json"
+            or "node_modules" in manifest_path.parts
+            or not all(path.is_relative_to(root) for path in paths)
+        ):
+            continue
+        manifest_text = _read_text_file(launch.manifest)
+        if not manifest_text:
+            continue
+        try:
+            manifest = json.loads(manifest_text)
+        except (ValueError, RecursionError):
+            continue
+        relative_paths = tuple(str(path.relative_to(root)) for path in paths)
+        if not isinstance(manifest, dict) or not omitted_from_declared_files(
+            manifest, relative_paths
+        ):
+            continue
+        remaining -= _NPM_OBFUSCATION_SAMPLE_BYTES
+        raw = _read_bytes(launch.file, _NPM_OBFUSCATION_SAMPLE_BYTES)
+        if raw is None:
+            continue
+        text = _decode_text(raw)
+        if not text or "_0x" not in text:
+            continue
+        masked = mask_javascript(text)
+        if not _NPM_OBFUSCATION_TABLE_RE.search(masked):
+            continue
+        lookups = list(_NPM_OBFUSCATION_LOOKUP_RE.finditer(masked))
+        if len(lookups) < 128 or len({match[1] for match in lookups}) < 16:
+            continue
+        findings.append(
+            _finding(
+                snapshot,
+                launch.file,
+                text,
+                _NPM_UNDECLARED_OBFUSCATED_INSTALL_RULE,
+                lookups[0].start(),
+                {
+                    "hook_path": launch.hook_path,
+                    "manifest_path": launch.manifest.relative_path,
+                    "obfuscated_calls_in_sample": len(lookups),
+                    "sampled_bytes": len(raw),
+                },
+            )
+        )
+    return findings
+
+
+def _analyze_large_npm_hooks(
+    snapshot: ArtifactSnapshot, scripts: Iterable[ArtifactFile]
+) -> list[Finding]:
+    """Run the credential rule on larger files with a confirmed lifecycle entrypoint."""
+    remaining = _LARGE_NPM_HOOK_SCAN_BYTES
+    findings: list[Finding] = []
+    for script in scripts:
+        if script.size > remaining:
+            continue
+        remaining -= script.size
+        raw = _read_bytes(script, script.size)
+        text = _decode_text(raw) if raw is not None else None
+        if text is None:
+            continue
+        if (offset := _npm_credential_exfil_offset(text)) is not None:
+            findings.append(
+                _finding(
+                    snapshot,
+                    script,
+                    text,
+                    _NPM_CREDENTIAL_EXFIL_RULE,
+                    offset,
+                    {"install_hook_target": True},
+                )
+            )
+        findings.extend(
+            _npm_credential_flow_findings(snapshot, script, text, {"install_hook_target": True})
+        )
+    return findings
+
+
+def _npm_credential_flow_findings(
+    snapshot: ArtifactSnapshot,
+    file: ArtifactFile,
+    text: str,
+    extra: dict[str, Any] | None = None,
+) -> list[Finding]:
+    flow = _find_npm_secret_flow(text)
+    if flow is None:
+        return []
+    details = {**(extra or {}), "credential_source": flow.source, "network_sink": flow.sink}
+    return [_finding(snapshot, file, text, _NPM_CREDENTIAL_FLOW_RULE, flow.offset, details)]
+
+
+def _find_npm_secret_flow(text: str) -> SecretFlow | None:
+    flow = find_secret_flow(text)
+    if flow is not None or "Function" not in text or "+" not in text:
+        return flow
+
+    masked = None
+    for index, match in enumerate(_JS_FUNCTION_STRING_RE.finditer(text)):
+        if index == 32:
+            break
+        opening = text.find("(", match.start(), match.end())
+        argument = _js_call_argument(text, opening)
+        if argument is None or not _JS_FUNCTION_INVOKED_RE.match(text, opening + len(argument) + 2):
+            continue
+        if len(_split_js_top_level(argument, ",")) != 1:
+            continue
+        pieces = _split_js_concatenation(argument)
+        if len(pieces) < 2 or not all(piece.lstrip().startswith(("'", '"')) for piece in pieces):
+            continue
+        body, _ = _fold_js_string(argument)
+        if body is None or (nested := find_secret_flow(body)) is None:
+            continue
+        if masked is None:
+            masked = mask_javascript(text)
+        if _JS_FUNCTION_STRING_RE.match(masked, match.start()):
+            return SecretFlow(match.start(), nested.source, nested.sink)
+    return None
+
+
 def _analyze_npm_script(
     snapshot: ArtifactSnapshot,
     file: ArtifactFile,
@@ -1680,16 +2215,42 @@ def _analyze_npm_script(
     encoded = _JS_ENCODED_EXEC_RE.search(text) or _JS_SINK_WRAPS_DECODE_RE.search(text)
     if encoded:
         findings.append(_finding(snapshot, file, text, _NPM_ENCODED_RULE, encoded.start(), extra))
-    obfuscated = _js_obfuscated_require_offset(text)
-    if obfuscated is not None:
+    concealed = _js_offscreen_loader_offset(text)
+    if concealed is not None:
+        column = concealed - text.rfind("\n", 0, concealed)
         findings.append(
-            _finding(snapshot, file, text, _NPM_OBFUSCATED_REQUIRE_RULE, obfuscated, extra)
+            _finding(
+                snapshot,
+                file,
+                text,
+                _NPM_CONCEALED_LOADER_RULE,
+                concealed,
+                {**(extra or {}), "column": column},
+            )
+        )
+    obfuscated = _js_obfuscated_require(text)
+    if obfuscated is not None:
+        offset, module = obfuscated
+        findings.append(
+            _finding(
+                snapshot,
+                file,
+                text,
+                _NPM_OBFUSCATED_REQUIRE_RULE,
+                offset,
+                {
+                    **(extra or {}),
+                    "decoded_module": module,
+                    "reason": f"the computed module name resolves to the sensitive Node.js module {module!r}",
+                },
+            )
         )
     exfil_offset = _npm_credential_exfil_offset(text)
     if exfil_offset is not None:
         findings.append(
             _finding(snapshot, file, text, _NPM_CREDENTIAL_EXFIL_RULE, exfil_offset, extra)
         )
+    findings.extend(_npm_credential_flow_findings(snapshot, file, text, extra))
     hijack = _wallet_network_hijack(text)
     if hijack is not None:
         offset, details = hijack
@@ -1704,6 +2265,36 @@ def _analyze_npm_script(
             )
         )
     return findings
+
+
+def _js_offscreen_loader_offset(text: str) -> int | None:
+    if _JS_OFFSCREEN_PADDING not in text or "require" not in text:
+        return None
+    padding_end = None
+    cursor = 0
+    while (token := _JS_OFFSCREEN_LOADER_TOKENS_RE.search(text, cursor)) is not None:
+        cursor = token.end()
+        if token.group("template") is not None and "${" in token[0]:
+            # Interpolations can contain nested templates, beyond this lexical check.
+            return None
+        if token.group("regexp_end") is not None and text.startswith(
+            ("/*", "//"), token.start("regexp_end")
+        ):
+            # A division before a comment can look like a regex with the wrong end.
+            if _JS_OFFSCREEN_PADDING in token[0]:
+                return None
+            cursor = token.start() + 1
+            continue
+        if token.group("padding") is not None:
+            padding_end = token.end()
+        elif (
+            token.group("loader") is not None
+            and padding_end is not None
+            and token.start() - padding_end <= 128
+            and _JS_LINE_BREAK_RE.search(text, padding_end, token.start()) is None
+        ):
+            return token.start()
+    return None
 
 
 def _wallet_network_hijack(text: str) -> tuple[int, dict[str, Any]] | None:
@@ -2056,10 +2647,75 @@ def _npm_credential_exfil_offset(text: str) -> int | None:
         key=lambda match: match.start(),
         default=None,
     )
-    return _text_exfil_offset(text, harvest, (_JS_NETWORK_RE, _JS_PROCESS_RE))
+    offset = _text_exfil_offset(text, harvest, (_JS_NETWORK_RE, _JS_PROCESS_RE))
+    return offset if offset is not None else _npm_wallet_seed_transfer_offset(text)
 
 
-def _js_obfuscated_require_offset(text: str) -> int | None:
+def _js_object_fields(expression: str) -> dict[str, str]:
+    """Simple literal fields with known keys and no spreads or duplicate bindings."""
+    expression = expression.strip()
+    if not expression.startswith("{") or not expression.endswith("}"):
+        return {}
+    fields = {}
+    for item in _split_js_top_level(expression[1:-1], ","):
+        if not item.strip():
+            continue
+        field = _split_js_top_level(item, ":")
+        if len(field) != 2:
+            return {}
+        key, value = (part.strip() for part in field)
+        if not _JS_OBJECT_KEY_RE.fullmatch(key):
+            key, escaped = _fold_js_string(key)
+            if key is None or escaped:
+                return {}
+        if key in fields:
+            return {}
+        fields[key] = value
+    return fields
+
+
+def _npm_wallet_seed_transfer_offset(text: str) -> int | None:
+    """Follow a generated seed directly into an outbound request and a wallet API."""
+    if not all(hint in text for hint in ("generateSeed", "fetch", "headers")):
+        return None
+    for binding in _JS_WALLET_CREDENTIAL_TOKENS.finditer(text):
+        seed = binding.group("seed")
+        if seed is None:
+            continue
+        generator_args = _js_call_argument(text, binding.end() - 1)
+        if generator_args is None:
+            continue
+        fetch = _JS_FETCH_AFTER_BINDING_RE.match(text, binding.end() + len(generator_args) + 1)
+        if fetch is None:
+            continue
+        fetch_args = _js_call_argument(text, fetch.end() - 1)
+        if fetch_args is None:
+            continue
+        args = _split_js_top_level(fetch_args, ",")
+        if len(args) != 2:
+            continue
+        destination, transformed = _fold_js_string(args[0])
+        if transformed or not destination or not _JS_LITERAL_HTTP_DESTINATION_RE.match(destination):
+            continue
+        options = _js_object_fields(args[1])
+        method, transformed = _fold_js_string(options.get("method", ""))
+        if transformed or method != "POST":
+            continue
+        headers = _js_object_fields(options.get("headers", ""))
+        if not any(
+            value == seed and name.lower() not in _JS_STANDARD_AUTH_HEADERS
+            for name, value in headers.items()
+        ):
+            continue
+        end = fetch.end() + len(fetch_args) + 1
+        seed_argument = re.compile(rf"\s*{re.escape(seed)}\s*[,)]")
+        for use in _JS_WALLET_CREDENTIAL_TOKENS.finditer(text, end, end + 512):
+            if use.group("wallet_use") and seed_argument.match(text, use.end(), use.end() + 128):
+                return fetch.start("fetch")
+    return None
+
+
+def _js_obfuscated_require(text: str) -> tuple[int, str] | None:
     for count, match in enumerate(_JS_REQUIRE_CALL_RE.finditer(text)):
         if count >= 5000:
             break
@@ -2074,7 +2730,7 @@ def _js_obfuscated_require_offset(text: str) -> int | None:
         if not obfuscated or module is None:
             continue
         if module.removeprefix("node:") in _JS_DANGEROUS_MODULES:
-            return match.start()
+            return match.start(), module
     return None
 
 

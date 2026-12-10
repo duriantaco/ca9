@@ -3,16 +3,41 @@ title: Dependency Update Review
 description: Compare npm lockfile updates using verified release artifacts, lifecycle declarations, and bounded static behavior observations.
 ---
 
-# Dependency update review
+# Dependency update & PR supply-chain review
 
-`ca9 review` explains what changed in an npm dependency update. It compares two
-v2/v3 `package-lock.json` files, keeps separate installed occurrences and dependency
-chains, and inspects the release artifacts for changed dependencies. Package code
-is never executed.
+`ca9 review` supports two local CLI modes (neither ever executes package code), plus GitHub Action pull-request workflows:
 
-For GitHub pull requests, the ca9 Action selects the event commits, discovers
-changed lockfiles, and writes a compact job summary with a detailed report
-available as a file. [Configure the Action](../integrations/github-action.md#review-dependency-updates-on-pull-requests)
+## 1. Git PR supply-chain review (npm + PyPI, 4 surfaces)
+
+```bash
+# Diff a PR branch from merge-base against main (recommended for PRs)
+ca9 review origin/main...HEAD
+
+# Diff uncommitted working-tree changes against HEAD
+ca9 review
+
+# Emit JSON or table output
+ca9 review main..HEAD -f json -o pr-review.json
+```
+
+Git PR mode (`ca9.pr-review.v1`) diffs lockfiles (`package-lock.json`, `pnpm-lock.yaml`,
+`yarn.lock`, `uv.lock`, `poetry.lock`, `Pipfile.lock`, `requirements*.txt`, `requirements/*.txt`)
+via `ca9.api.review_upgrades` (including HTTP Range partial wheel inspection and sanitized code
+diff hunks), checks newly added packages for slopsquatting/thin history and Sentinel/OSV malware,
+detects package-manager hardening regressions (`ca9.api.hardening_regressions`), and surfaces
+newly introduced AI agent/IDE config risks (`ca9.api.agent_config`) and credentialed CI
+publish-job vulnerabilities (`ca9.api.audit_workflows`).
+
+## 2. Direct npm lockfile comparison (`--base` / `--head`)
+
+`ca9 review --base BASE --head HEAD` explains what changed in an npm dependency update.
+It compares two v2/v3 `package-lock.json` files directly without Git (`ca9.dependency-review.v1`),
+keeps separate installed occurrences and dependency chains, and inspects the release artifacts
+for changed dependencies. Package code is never executed.
+
+For GitHub pull requests, see the [GitHub Action guide](../integrations/github-action.md)
+for `command: pr-review` (4-surface multi-ecosystem PR review with sticky PR comments) and
+`command: review` (committed npm lockfile review against PR event commits with job summary).
 
 ```bash
 git show main:package-lock.json > /tmp/base-package-lock.json
@@ -21,7 +46,7 @@ ca9 review --base /tmp/base-package-lock.json --head package-lock.json \
   -f json -o dependency-review.json
 ```
 
-`--base` and `--head` accept file paths. They do not accept Git refs. The Markdown
+`--base` and `--head` accept file paths (use `--base-ref` / `--head-ref` or positional `BASE...HEAD` for Git refs). The Markdown
 report is suitable for a PR comment; JSON preserves all observations, including
 unchanged ones, in the `ca9.dependency-review.v1` schema.
 

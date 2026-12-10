@@ -48,6 +48,8 @@ def _target_implies_direct_dependency(target: str) -> bool:
 
 
 class TrivyParser:
+    source_name = "trivy"
+
     def can_parse(self, data: Any) -> bool:
         if not isinstance(data, dict):
             return False

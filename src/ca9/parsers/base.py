@@ -8,6 +8,8 @@ from ca9.models import Vulnerability
 
 
 class SCAParser(Protocol):
+    source_name: str
+
     def can_parse(self, data: Any) -> bool: ...
 
     def parse(self, data: Any) -> list[Vulnerability]: ...

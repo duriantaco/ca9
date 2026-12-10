@@ -299,6 +299,7 @@ class Report:
     warnings: list[str] = field(default_factory=list)
     ignored_results: list[PolicyIgnoredResult] = field(default_factory=list)
     scan_coverage: ScanCoverage | None = None
+    input_source: str | None = None
 
     @property
     def total(self) -> int:

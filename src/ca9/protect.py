@@ -5,17 +5,20 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ca9 import api
 from ca9.analyzers.github_actions import analyze_github_actions_workflows
 from ca9.analyzers.supply_chain import SupplyChainPolicy
-from ca9.core.models import Decision, Finding
+from ca9.core.models import Decision, Evidence, Finding, RiskSignal, SourceEvidence
 from ca9.inventory import build_inventory
 from ca9.package_feed import (
     FeedStatus,
     feed_status,
     package_age_findings,
     package_malware_findings,
+    package_suspicious_findings,
 )
 from ca9.package_policy import PackagePolicy, expired_policy_exceptions
+from ca9.review.render import _text as _escape_md
 from ca9.runtime.preflight import RuntimePreflightError, parse_install_command
 from ca9.supply_chain import (
     SupplyChainReport,
@@ -78,6 +81,8 @@ class ProtectReport:
     checks: tuple[ProtectCheck, ...]
     feed: FeedStatus
     supply_chain: SupplyChainReport
+    hardening: dict[str, Any] | None = None
+    agent_inventory: dict[str, Any] | None = None
 
     @property
     def blocking_checks(self) -> int:
@@ -113,7 +118,7 @@ class ProtectReport:
         }
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "schema_version": PROTECT_SCHEMA,
             "repo_path": self.repo_path,
             "summary": self.summary(),
@@ -134,6 +139,11 @@ class ProtectReport:
             "supply_chain": self.supply_chain.to_dict(),
             "recommendations": _report_recommendations(self),
         }
+        if self.hardening is not None:
+            payload["hardening"] = self.hardening
+        if self.agent_inventory is not None:
+            payload["agent_config"] = self.agent_inventory
+        return payload
 
 
 def build_protect_report(
@@ -141,6 +151,7 @@ def build_protect_report(
     policy: PackagePolicy,
     *,
     scan_workflows: bool = True,
+    scan_agent_configs: bool = True,
     feed_cache_dir: Path | None = None,
 ) -> ProtectReport:
     repo = repo_path.resolve()
@@ -163,12 +174,35 @@ def build_protect_report(
         policy,
         cache_dir=feed_cache_dir,
     )
+    suspicious_findings, suspicious_warnings = package_suspicious_findings(
+        inventory.packages,
+        policy,
+        cache_dir=feed_cache_dir,
+    )
     policy_findings.extend(age_findings)
     policy_findings.extend(malware_findings)
+    policy_findings.extend(suspicious_findings)
     feed_warnings.extend(age_warnings)
     feed_warnings.extend(malware_warnings)
+    feed_warnings.extend(suspicious_warnings)
 
-    workflow_findings = analyze_github_actions_workflows(repo) if scan_workflows else []
+    workflow_findings: list[Finding] = []
+    ci_audit_receipt: dict[str, Any] | None = None
+    if scan_workflows:
+        workflow_findings.extend(analyze_github_actions_workflows(repo))
+        ci_audit = api.audit_workflows(repo)
+        ci_audit_receipt = ci_audit.get("receipt") if isinstance(ci_audit, dict) else None
+        workflow_findings.extend(_ci_audit_findings(ci_audit.get("findings") or ()))
+
+    agent_findings: list[Finding] = []
+    agent_inventory: dict[str, Any] | None = None
+    if scan_agent_configs:
+        agent_scan = api.agent_config(repo)
+        agent_inventory = agent_scan.get("inventory")
+        agent_findings = _agent_config_findings(agent_scan.get("findings") or ())
+
+    hardening = api.hardening_settings(repo)
+
     supply_policy = SupplyChainPolicy(
         trusted_indexes=policy.registries.allow,
         denied_indexes=policy.registries.deny,
@@ -179,7 +213,7 @@ def build_protect_report(
     supply_chain = build_supply_chain_report(
         inventory,
         policy=supply_policy,
-        extra_findings=[*policy_findings, *workflow_findings],
+        extra_findings=[*policy_findings, *workflow_findings, *agent_findings],
         extra_warnings=feed_warnings,
     )
 
@@ -188,9 +222,20 @@ def build_protect_report(
         _feed_posture_check(status, policy),
         _inventory_posture_check(supply_chain),
         _exception_posture_check(policy),
+        _hardening_posture_check(hardening),
     ]
+    if scan_agent_configs:
+        checks.append(
+            _agent_config_posture_check(
+                agent_inventory or {}, agent_findings, supply_chain.decisions
+            )
+        )
     if scan_workflows:
-        checks.append(_workflow_posture_check(repo, workflow_findings, supply_chain.decisions))
+        checks.append(
+            _workflow_posture_check(
+                repo, workflow_findings, supply_chain.decisions, ci_audit_receipt
+            )
+        )
 
     return ProtectReport(
         repo_path=str(repo),
@@ -199,6 +244,8 @@ def build_protect_report(
         checks=tuple(checks),
         feed=status,
         supply_chain=supply_chain,
+        hardening=hardening,
+        agent_inventory=agent_inventory,
     )
 
 
@@ -243,13 +290,14 @@ def protect_report_to_table(report: ProtectReport) -> str:
         for finding, decision in actionable:
             target = finding.metadata.get("package") or finding.package_key
             lines.append(
-                f"  [{decision.action.upper()}] {decision.policy_id} {target}: {decision.reason}"
+                f"  [{decision.action.upper()}] {_safe_term(decision.policy_id)} "
+                f"{_safe_term(target)}: {_safe_term(decision.reason)}"
             )
 
     recommendations = _report_recommendations(report)
     if recommendations:
         lines.extend(["", "Next actions:"])
-        lines.extend(f"  - {item}" for item in recommendations)
+        lines.extend(f"  - {_safe_term(item)}" for item in recommendations)
     return "\n".join(lines)
 
 
@@ -316,7 +364,7 @@ def protect_report_to_markdown(report: ProtectReport) -> str:
     recommendations = _report_recommendations(report)
     if recommendations:
         lines.extend(["", "## Next actions", ""])
-        lines.extend(f"- {item}" for item in recommendations)
+        lines.extend(f"- {_md(item)}" for item in recommendations)
     return "\n".join(lines)
 
 
@@ -709,14 +757,192 @@ def _workflow_posture_check(
     repo: Path,
     findings: list[Finding],
     decisions: tuple[Decision, ...],
+    ci_audit_receipt: dict[str, Any] | None = None,
 ) -> ProtectCheck:
-    paths = tuple(
+    paths = list(
         sorted(
             _relative(path, repo)
             for path in (repo / ".github" / "workflows").glob("*")
             if path.is_file() and path.suffix.lower() in {".yml", ".yaml"}
         )
     )
+    for extra_name in (".gitlab-ci.yml", "action.yml", "action.yaml"):
+        if (repo / extra_name).is_file():
+            paths.append(extra_name)
+    path_tuple = tuple(dict.fromkeys(paths))
+    finding_fingerprints = {finding.fingerprint for finding in findings}
+    relevant = [
+        decision for decision in decisions if decision.finding_fingerprint in finding_fingerprints
+    ]
+    blocking = sum(decision.action == "block" for decision in relevant)
+    warning = sum(decision.action in {"warn", "investigate"} for decision in relevant)
+    receipt_status = str((ci_audit_receipt or {}).get("status") or "")
+    receipt_incomplete = receipt_status in {"partial", "yaml_unavailable"} or bool(
+        (ci_audit_receipt or {}).get("truncated")
+    )
+    if blocking:
+        status = "block"
+    elif warning or receipt_incomplete:
+        status = "warn"
+    else:
+        status = "pass"
+    detail = (
+        f"scanned {len(path_tuple)} workflow file(s); "
+        f"{blocking} blocking and {warning} warning decision(s)"
+    )
+    if receipt_incomplete:
+        detail += f" (publish-job audit {receipt_status or 'incomplete'})"
+    return ProtectCheck(
+        check_id="ca9.protect.github_actions",
+        status=status,
+        title="CI workflow and publish-job trust boundaries",
+        detail=detail,
+        paths=path_tuple,
+        remediation=(
+            "Apply the workflow remediations in the policy findings."
+            if relevant
+            else "Fix malformed CI workflow YAML so publish-job trust boundaries can be audited."
+            if receipt_incomplete
+            else None
+        ),
+    )
+
+
+_AGENT_BLOCK_SIGNALS = frozenset(
+    {
+        "agent_hook_command",
+        "editor_folder_open_task",
+        "agent_base_url_override",
+        "mcp_server_hidden_path",
+    }
+)
+
+
+def _agent_config_findings(
+    raw_findings: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for item in raw_findings:
+        signal_type = str(item.get("signal_type") or "agent_config")
+        file_path = str(item.get("file") or ".")
+        name = str(item.get("name") or file_path)
+        line = item.get("line") if isinstance(item.get("line"), int) else None
+        severity = str(item.get("severity") or "medium").lower()
+        action = (
+            "block" if signal_type in _AGENT_BLOCK_SIGNALS else str(item.get("action") or "warn")
+        )
+        if action not in {"block", "warn", "investigate"}:
+            action = "warn"
+        key = f"agent-config:{file_path}:{name}"
+        source = SourceEvidence(
+            source="agent/editor configuration",
+            path=file_path,
+            reader="ca9 agent_config scanner",
+        )
+        evidence_meta: dict[str, Any] = dict(item.get("evidence") or {})
+        if line is not None:
+            evidence_meta["line"] = line
+        evidence = Evidence(
+            kind=signal_type,
+            description=str(item.get("reason") or item.get("title") or signal_type),
+            source=source,
+            metadata=evidence_meta,
+        )
+        signal = RiskSignal(
+            signal_type=signal_type,
+            package_key=key,
+            severity=severity,
+            confidence="high",
+            evidence=(evidence,),
+            metadata={"file": file_path, "name": name},
+        )
+        findings.append(
+            Finding(
+                title=str(item.get("title") or signal_type),
+                signal_type=signal_type,
+                package_key=key,
+                severity=severity,
+                signals=(signal,),
+                evidence=(evidence,),
+                metadata={
+                    "action": action,
+                    "reason": str(item.get("reason") or item.get("title") or signal_type),
+                    "package": f"{file_path}:{name}",
+                    "policy_id": f"ca9.{signal_type}",
+                    "line": line,
+                    "remediation": item.get("remediation"),
+                },
+            )
+        )
+    return findings
+
+
+def _ci_audit_findings(
+    raw_findings: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for item in raw_findings:
+        signal_type = str(item.get("signal_type") or "ci_publish")
+        file_path = str(item.get("file") or ".")
+        job_name = str(item.get("name") or file_path)
+        line = item.get("line") if isinstance(item.get("line"), int) else None
+        severity = str(item.get("severity") or "high").lower()
+        action = str(item.get("action") or "warn")
+        if action not in {"block", "warn", "investigate"}:
+            action = "warn"
+        ecosystem = str(item.get("ecosystem") or "github-actions")
+        target_label = file_path if job_name == file_path else f"{file_path}:{job_name}"
+        key = f"{ecosystem}:{target_label}"
+        source = SourceEvidence(
+            source="CI workflow publish-job audit",
+            path=file_path,
+            reader="ca9 ci.audit",
+        )
+        evidence_meta: dict[str, Any] = dict(item.get("evidence") or {})
+        if line is not None:
+            evidence_meta["line"] = line
+        evidence = Evidence(
+            kind=signal_type,
+            description=str(item.get("reason") or item.get("title") or signal_type),
+            source=source,
+            metadata=evidence_meta,
+        )
+        signal = RiskSignal(
+            signal_type=signal_type,
+            package_key=key,
+            severity=severity,
+            confidence="high",
+            evidence=(evidence,),
+            metadata={"file": file_path, "job": job_name},
+        )
+        findings.append(
+            Finding(
+                title=str(item.get("title") or signal_type),
+                signal_type=signal_type,
+                package_key=key,
+                severity=severity,
+                signals=(signal,),
+                evidence=(evidence,),
+                metadata={
+                    "action": action,
+                    "reason": str(item.get("reason") or item.get("title") or signal_type),
+                    "package": target_label,
+                    "workflow_path": file_path,
+                    "policy_id": f"ca9.{signal_type}",
+                    "line": line,
+                    "remediation": item.get("remediation"),
+                },
+            )
+        )
+    return findings
+
+
+def _agent_config_posture_check(
+    inventory: dict[str, Any],
+    findings: list[Finding],
+    decisions: tuple[Decision, ...],
+) -> ProtectCheck:
+    files = tuple(sorted(str(f) for f in inventory.get("files") or ()))
     finding_fingerprints = {finding.fingerprint for finding in findings}
     relevant = [
         decision for decision in decisions if decision.finding_fingerprint in finding_fingerprints
@@ -725,23 +951,75 @@ def _workflow_posture_check(
     warning = sum(decision.action in {"warn", "investigate"} for decision in relevant)
     if blocking:
         status = "block"
-    elif warning:
+    elif warning or inventory.get("status") == "partial":
         status = "warn"
     else:
         status = "pass"
     detail = (
-        f"scanned {len(paths)} workflow file(s); "
-        f"{blocking} blocking and {warning} warning decision(s)"
+        f"scanned {len(files)} agent/IDE config file(s); "
+        f"{blocking} blocking and {warning} warning finding(s)"
     )
     return ProtectCheck(
-        check_id="ca9.protect.github_actions",
+        check_id="ca9.protect.agent_config",
         status=status,
-        title="GitHub Actions trust boundaries",
+        title="AI agent & IDE config trust boundaries",
         detail=detail,
-        paths=paths,
+        paths=files,
         remediation=(
-            "Apply the workflow remediations in the policy findings." if relevant else None
+            "Review or remove risky hooks, base-URL overrides, and unpinned MCP servers "
+            "before opening this repository with an AI coding agent."
+            if relevant
+            else None
         ),
+    )
+
+
+def _hardening_posture_check(hardening: dict[str, Any]) -> ProtectCheck:
+    scripts = hardening.get("scripts") or {}
+    workflow_overrides = list(scripts.get("workflow_overrides") or ())
+    cooldown_overrides = list(hardening.get("cooldown_overrides") or ())
+    ignored = list(hardening.get("ignored") or ())
+    errors = list(hardening.get("errors") or ())
+    cooldown = hardening.get("cooldown") or {}
+    active_cooldowns = [key for key, value in cooldown.items() if value is not None]
+
+    issues: list[str] = []
+    paths: list[str] = []
+    if workflow_overrides:
+        issues.append(f"{len(workflow_overrides)} CI script-lock override(s)")
+        paths.extend(str(item["file"]) for item in workflow_overrides if item.get("file"))
+    if cooldown_overrides:
+        issues.append(f"{len(cooldown_overrides)} CI cooldown override(s)")
+        paths.extend(str(item["file"]) for item in cooldown_overrides if item.get("file"))
+    if ignored:
+        issues.append(f"{len(ignored)} ignored manager setting(s)")
+        paths.extend(str(item["file"]) for item in ignored if item.get("file"))
+    if errors or hardening.get("status") == "partial":
+        issues.append(f"{len(errors) or 1} unreadable hardening config file(s)")
+        paths.extend(str(item["file"]) for item in errors if item.get("file"))
+
+    if issues:
+        return ProtectCheck(
+            check_id="ca9.protect.hardening",
+            status="warn",
+            title="Package-manager install hardening",
+            detail="; ".join(issues),
+            paths=tuple(dict.fromkeys(paths)),
+            remediation=(
+                "Remove CI overrides that re-enable install scripts or weaken release-age "
+                "cooldowns, and fix ignored or unreadable hardening config files."
+            ),
+        )
+
+    if active_cooldowns:
+        detail = f"configured release-age cooldowns: {', '.join(sorted(active_cooldowns))}"
+    else:
+        detail = "no active CI hardening overrides detected"
+    return ProtectCheck(
+        check_id="ca9.protect.hardening",
+        status="pass",
+        title="Package-manager install hardening",
+        detail=detail,
     )
 
 
@@ -780,7 +1058,21 @@ def _relative(path: Path, repo: Path) -> str:
 
 
 def _md(value: str) -> str:
-    return value.replace("|", "\\|").replace("\n", " ")
+    return _escape_md(value)
+
+
+def _safe_term(value: Any) -> str:
+    import unicodedata
+
+    text = str(value)
+    return "".join(
+        " "
+        if ch in "\n\r\t"
+        else f"\\u{ord(ch):04x}"
+        if unicodedata.category(ch) in {"Cc", "Cf", "Cs", "Zl", "Zp"}
+        else ch
+        for ch in text
+    )
 
 
 def _sarif_location(path: str, line: int | None = None) -> dict[str, Any]:

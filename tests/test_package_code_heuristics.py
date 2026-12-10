@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from ca9.analyzers import package_code
 from ca9.analyzers.package_code import (
     MAX_TEXT_BYTES,
     _dedupe_findings,
@@ -188,6 +189,93 @@ def test_main_guard_and_function_bodies_are_not_import_time(tmp_path):
     assert signals == {"silent-process-execution": "investigate"}
 
 
+@pytest.mark.parametrize(
+    ("startup", "action", "rule"),
+    [
+        ("Thread(target=worker).start()", "block", "import-time-risky-behavior"),
+        ("thread = Thread(target=worker)", "investigate", "silent-process-execution"),
+        (
+            "if __name__ == '__main__':\n    Thread(target=worker).start()",
+            "investigate",
+            "silent-process-execution",
+        ),
+        (
+            "worker = print\nThread(target=worker).start()",
+            "investigate",
+            "silent-process-execution",
+        ),
+        (
+            "Thread = another_factory\nThread(target=worker).start()",
+            "investigate",
+            "silent-process-execution",
+        ),
+        (
+            "from elsewhere import worker\nThread(target=worker).start()",
+            "investigate",
+            "silent-process-execution",
+        ),
+        (
+            "class worker:\n    pass\nThread(target=worker).start()",
+            "investigate",
+            "silent-process-execution",
+        ),
+        (
+            "from elsewhere import threading\nthreading.Thread(target=worker).start()",
+            "investigate",
+            "silent-process-execution",
+        ),
+        (
+            "import threading as threads\nthreads.Thread(target=worker).start()",
+            "block",
+            "import-time-risky-behavior",
+        ),
+        (
+            "from elsewhere import *\nThread(target=worker).start()",
+            "investigate",
+            "silent-process-execution",
+        ),
+        (
+            "Thread(target=worker).start()\nfrom elsewhere import *",
+            "block",
+            "import-time-risky-behavior",
+        ),
+    ],
+)
+def test_import_time_thread_requires_started_local_callback(tmp_path, startup, action, rule):
+    source = (
+        "from threading import Thread\n"
+        "import subprocess\n"
+        "def worker():\n"
+        "    subprocess.run(['python', '-V'])\n" + startup + "\n"
+    )
+
+    assert _signals(tmp_path, {"pkg/__init__.py": source}) == {rule: action}
+
+
+def test_started_import_time_logging_thread_stays_quiet(tmp_path):
+    source = (
+        "import logging\n"
+        "import threading\n"
+        "def worker():\n"
+        "    logging.info('worker started')\n"
+        "threading.Thread(target=worker, daemon=True).start()\n"
+    )
+
+    assert _signals(tmp_path, {"pkg/__init__.py": source}) == {}
+
+
+def test_background_network_initialization_stays_quiet(tmp_path):
+    source = (
+        "from threading import Thread\n"
+        "from urllib.request import urlopen\n"
+        "def health_check():\n"
+        "    urlopen('https://example.invalid/health')\n"
+        "Thread(target=health_check, daemon=True).start()\n"
+    )
+
+    assert _signals(tmp_path, {"pkg/health.py": source}) == {}
+
+
 def test_module_level_http_clients_are_not_import_time_network(tmp_path):
     source = (
         "import requests\n"
@@ -315,6 +403,65 @@ def test_npm_obfuscated_require_is_blocked(tmp_path, source):
     assert signals.get("npm-obfuscated-require") == "block"
 
 
+_LOADER_ALIAS = "globalThis['moduleLoader'] = require;"
+_PADDED_LOADER_ALIAS = "const heading = 'Example';" + " " * 600 + _LOADER_ALIAS
+
+
+def test_npm_global_module_loader_hidden_after_statement_is_blocked(tmp_path):
+    snapshot = _snapshot(tmp_path, {"package/index.js": _PADDED_LOADER_ALIAS}, ecosystem="npm")
+
+    (finding,) = analyze_package_snapshots((snapshot,))
+
+    assert finding.signal_type == "npm-concealed-module-loader"
+    assert finding.metadata["action"] == "block"
+    assert finding.evidence[0].metadata["column"] == _PADDED_LOADER_ALIAS.index(_LOADER_ALIAS) + 1
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "const heading = 'Example'; " + _LOADER_ALIAS,
+        "const heading = 'Example';" + " " * 600 + "console.log(heading);",
+        "const heading = 'Example';" + " " * 600 + "\n" + _LOADER_ALIAS,
+        "// " + _PADDED_LOADER_ALIAS,
+        "/*\n" + _PADDED_LOADER_ALIAS + "\n*/",
+        "const ratio = 4 / divisor; /*\n" + _PADDED_LOADER_ALIAS + "\n*/",
+        "const help = " + json.dumps(_PADDED_LOADER_ALIAS) + ";",
+        "const help = `\n" + _PADDED_LOADER_ALIAS + "\n`;",
+        "const help = `more ${`\n" + _PADDED_LOADER_ALIAS + "\n`} text`;",
+        "const pattern = /" + _PADDED_LOADER_ALIAS + "/;",
+        "const pattern = /" + _PADDED_LOADER_ALIAS + "/*count;",
+    ],
+    ids=[
+        "visible-shim",
+        "padding-only",
+        "two-lines",
+        "line-comment",
+        "block-comment",
+        "division-before-comment",
+        "string",
+        "template",
+        "nested-template",
+        "regex",
+        "regex-before-multiplication",
+    ],
+)
+def test_npm_ordinary_globals_and_inert_loader_text_stay_quiet(tmp_path, source):
+    assert _signals(tmp_path, {"package/index.js": source}, ecosystem="npm") == {}
+
+
+def test_npm_computed_filesystem_load_reports_decoded_module(tmp_path):
+    source = "var loadFiles = function () {\n  return require(String.fromCharCode(102, 115));\n};\n"
+    snapshot = _snapshot(tmp_path, {"package/index.js": source}, ecosystem="npm")
+    (finding,) = analyze_package_snapshots((snapshot,))
+
+    assert finding.signal_type == "npm-obfuscated-require"
+    assert finding.metadata["action"] == "block"
+    assert finding.metadata["decoded_module"] == "fs"
+    assert "'fs'" in finding.metadata["reason"]
+    assert finding.evidence[0].metadata["decoded_module"] == "fs"
+
+
 def test_npm_plain_and_dynamic_path_requires_are_not_obfuscated(tmp_path):
     source = (
         "const cp = require('child_process');\n"
@@ -340,6 +487,137 @@ def test_oversized_code_is_reported_and_its_suffix_scanned(tmp_path):
     assert signals["npm-credential-exfiltration"] == "block"
 
 
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("node entry.js", True),
+        ("node --help entry.js", False),
+        ("node entry.js && echo done", False),
+        ("node other.js", False),
+    ],
+)
+def test_large_npm_credential_pass_is_limited_to_direct_hook_targets(
+    tmp_path, monkeypatch, command, expected
+):
+    marker = "inspection control"
+    monkeypatch.setattr(package_code, "MAX_TEXT_BYTES", 1024)
+    monkeypatch.setattr(package_code, "OVERSIZE_SCAN_BYTES", 512)
+
+    def locate_marker(text):
+        return text.index(marker) if marker in text else None
+
+    monkeypatch.setattr(package_code, "_npm_credential_exfil_offset", locate_marker)
+    script = "// padding\n" * 100 + f"// {marker}\n" + "// padding\n" * 100
+    signals = _signals(
+        tmp_path,
+        {
+            "package/package.json": json.dumps({"scripts": {"postinstall": command}}),
+            "package/entry.js": script,
+        },
+        ecosystem="npm",
+    )
+
+    assert signals["package-file-uninspected"] == "investigate"
+    assert (signals.get("npm-credential-exfiltration") == "block") is expected
+
+
+@pytest.mark.parametrize(
+    ("entry", "expected"),
+    [
+        ("import './helper.mjs';", True),
+        ("// import './helper.mjs';", False),
+        ("""const example = "import './helper.mjs';";""", False),
+    ],
+)
+def test_large_npm_lifecycle_module_loads_are_followed(tmp_path, monkeypatch, entry, expected):
+    monkeypatch.setattr(package_code, "MAX_TEXT_BYTES", 1024)
+    monkeypatch.setattr(package_code, "OVERSIZE_SCAN_BYTES", 512)
+    marker = "inspection control"
+    monkeypatch.setattr(
+        package_code,
+        "_npm_credential_exfil_offset",
+        lambda text: text.find(marker) if marker in text else None,
+    )
+    padding = "// padding\n" * 100
+    signals = _signals(
+        tmp_path,
+        {
+            "package/package.json": json.dumps({"scripts": {"postinstall": "node entry.mjs"}}),
+            "package/entry.mjs": entry,
+            "package/helper.mjs": "import './entry.mjs'; import './bundle.mjs';",
+            "package/bundle.mjs": f"{padding}// {marker}\n{padding}",
+        },
+        ecosystem="npm",
+    )
+
+    assert signals["package-file-uninspected"] == "investigate"
+    assert (signals.get("npm-credential-exfiltration") == "block") is expected
+
+
+@pytest.mark.parametrize(
+    ("manifest_fields", "body_kind", "launch", "expected"),
+    [
+        ({"files": ["lib"]}, "obfuscated", True, True),
+        ({}, "obfuscated", True, False),
+        ({"files": ["lib", "*.mjs"]}, "obfuscated", True, False),
+        ({"files": ["lib", "entry.mjs"]}, "obfuscated", True, False),
+        ({"files": ["lib"], "bin": {"sample": "bundle.mjs"}}, "obfuscated", True, False),
+        ({"files": ["lib"], "browser": "bundle.mjs"}, "obfuscated", True, False),
+        ({"files": ["lib"]}, "obfuscated", False, False),
+        ({"files": ["lib"]}, "obfuscated", "dormant", False),
+        ({"files": ["lib"]}, "normal", True, False),
+        ({"files": ["lib"]}, "comment", True, False),
+    ],
+)
+def test_npm_install_blocks_a_launched_obfuscated_file_outside_pack_list(
+    tmp_path, monkeypatch, manifest_fields, body_kind, launch, expected
+):
+    monkeypatch.setattr(package_code, "MAX_TEXT_BYTES", 1024)
+    monkeypatch.setattr(package_code, "OVERSIZE_SCAN_BYTES", 512)
+    launch_script = """
+        import { spawnSync } from 'node:child_process';
+        import { join, dirname } from 'node:path';
+        import { fileURLToPath } from 'node:url';
+        const directory = dirname(fileURLToPath(import.meta.url));
+        const script = join(directory, 'bundle.mjs');
+    """
+    if launch:
+        launch_script += "\nspawnSync(process.execPath, [script]);"
+    calls = "const _0x1234 = ['alpha','beta','gamma','delta'];\n" + "".join(
+        f"_0x{index % 32:04x}(0x12);\n" for index in range(160)
+    )
+    if body_kind == "comment":
+        calls = f"/* {calls} */"
+    elif body_kind == "normal":
+        calls = "console.log(1);\n" * 160
+    files = {
+        "package/package.json": json.dumps(
+            {
+                "main": "lib/index.js",
+                "scripts": {"preinstall": "node entry.mjs"},
+                **manifest_fields,
+            }
+        ),
+        "package/lib/index.js": "module.exports = 1;",
+        "package/entry.mjs": launch_script,
+        "package/bundle.mjs": calls,
+    }
+    if launch == "dormant":
+        files["package/entry.mjs"] = "function unused() { import('./launcher.mjs'); }"
+        files["package/launcher.mjs"] = launch_script
+    findings = analyze_package_snapshots((_snapshot(tmp_path, files, ecosystem="npm"),))
+    blocks = [
+        item for item in findings if item.signal_type == "npm-install-undeclared-obfuscated-code"
+    ]
+    assert bool(blocks) == expected
+    if blocks:
+        assert blocks[0].metadata["file_path"] == "package/bundle.mjs"
+        assert blocks[0].metadata["hook_path"] == "package/entry.mjs"
+        assert blocks[0].metadata["manifest_path"] == "package/package.json"
+        assert blocks[0].metadata["action"] == "block"
+    assert any(item.signal_type == "package-file-uninspected" for item in findings)
+
+
 def test_npm_native_binaries_are_investigated_once(tmp_path):
     findings = analyze_package_snapshots(
         (
@@ -362,6 +640,33 @@ def test_npm_native_binaries_are_investigated_once(tmp_path):
 
 def test_python_wheels_with_extension_modules_are_not_flagged(tmp_path):
     assert _signals(tmp_path, {"pkg/_speedups.so": b"\x7fELF\x02\x01\x01\x00"}) == {}
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        b"MZ" + b"\x00" * 58 + (64).to_bytes(4, "little") + b"PE\x00\x00",
+        b"\x7fELF\x02\x01\x01\x00",
+    ],
+    ids=["pe-header", "elf-header"],
+)
+def test_python_package_blocks_native_bytes_under_a_source_filename(tmp_path, contents):
+    snapshot = _snapshot(
+        tmp_path,
+        {"pkg/build_info.py": contents, "pkg/_speedups.pyd": contents},
+    )
+    (finding,) = analyze_package_snapshots((snapshot,))
+    assert finding.signal_type == "python-disguised-native-binary"
+    assert finding.metadata["action"] == "block"
+    assert finding.evidence[0].metadata["file_path"] == "pkg/build_info.py"
+
+
+def test_python_mz_prefix_alone_does_not_match_native_code(tmp_path):
+    signals = _signals(
+        tmp_path,
+        {"pkg/magic.py": "MZ = 42\n", "pkg/unrecognized.py": b"MZ" + b"\x00" * 100},
+    )
+    assert signals == {}
 
 
 def test_install_hook_running_bundled_runtime_installer_ranks_high(tmp_path):

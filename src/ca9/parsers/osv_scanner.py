@@ -263,6 +263,8 @@ def _build_vulnerability(
 class OsvScannerParser:
     """Parse the native JSON output from ``osv-scanner --format json``."""
 
+    source_name = "osv-scanner"
+
     def can_parse(self, data: Any) -> bool:
         if not isinstance(data, dict):
             return False

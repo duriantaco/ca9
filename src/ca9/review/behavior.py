@@ -530,10 +530,10 @@ def _observation_evidence(text: str, rule: str, suffix: str) -> str:
         # line and indentation changes are excluded without rewriting strings.
         import ast
 
-        try:
-            return ast.dump(ast.parse(text), include_attributes=False)
-        except SyntaxError:
-            return text
+        tree = package_code._parse_python(text)
+        if tree is not None:
+            return ast.dump(tree, include_attributes=False)
+        return text
     patterns = {
         "npm-encoded-execution": (
             package_code._JS_ENCODED_EXEC_RE,

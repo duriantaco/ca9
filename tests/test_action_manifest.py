@@ -292,3 +292,361 @@ def test_review_rejects_invalid_output_locations(tmp_path, tmp_path_factory, rev
     assert not (tmp_path / path).exists()
     assert not (outside / "new.json").exists()
     assert not any(row.startswith(("report-written=true", "output-path=")) for row in outputs)
+
+
+def test_action_runs_pr_review_command_and_defaults_to_markdown(tmp_path):
+    subprocess.run(["git", "-C", str(tmp_path), "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.email", "dev@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.name", "Dev"],
+        check=True,
+        capture_output=True,
+    )
+    (tmp_path / ".npmrc").write_text("ignore-scripts=true\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", ".npmrc"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "commit", "-m", "base"],
+        check=True,
+        capture_output=True,
+    )
+    base_sha = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (tmp_path / ".npmrc").write_text("ignore-scripts=false\n")
+    subprocess.run(["git", "-C", str(tmp_path), "add", ".npmrc"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "commit", "-m", "head"],
+        check=True,
+        capture_output=True,
+    )
+
+    step, outputs = run_action_step(
+        tmp_path,
+        CA9_COMMAND="pr-review",
+        CA9_BASE_REF=base_sha,
+        CA9_HEAD_REF="HEAD",
+        CA9_OFFLINE="true",
+        CA9_FORMAT="",
+        CA9_OUTPUT="",
+    )
+    assert step.returncode == 0, step.stderr
+    assert "exit-code=1" in outputs
+    assert "report-written=true" in outputs
+    assert "effective-format=markdown" in outputs
+    report_md = (tmp_path / "ca9-review.md").read_text()
+    assert "<!-- ca9-pr-review -->" in report_md
+    assert "Install Hardening Regressions" in report_md
+
+
+def test_action_rejects_format_override_in_extra_args_and_non_markdown_pr_comment(tmp_path):
+    (tmp_path / "input.json").write_text('{"Results": []}')
+    step, _ = run_action_step(tmp_path, CA9_EXTRA_ARGS="-f json")
+    assert step.returncode == 2
+    assert "Do not pass '-f' in extra-args" in step.stderr
+
+    step2, _ = run_action_step(
+        tmp_path, CA9_COMMAND="pr-review", CA9_FORMAT="json", CA9_COMMENT_PR="true"
+    )
+    assert step2.returncode == 64
+    assert "comment-pr requires markdown" in step2.stderr
+
+
+def test_post_pr_comment_ignores_spoofed_author_closes_markdown_and_handles_fork_403(
+    tmp_path, monkeypatch
+):
+    import urllib.error
+
+    from scripts.post_pr_comment import (
+        STICKY_MARKER,
+        truncate_comment_body,
+        upsert_pr_comment,
+    )
+    from scripts.post_pr_comment import (
+        main as post_main,
+    )
+
+    calls = []
+
+    def fake_request(url, *, token, method="GET", payload=None):
+        calls.append((method, url, payload))
+        if method == "GET" and url.endswith("/user"):
+            return {"login": "github-actions[bot]"}
+        if method == "GET":
+            return [
+                {"id": 11, "body": f"{STICKY_MARKER}\nspoofed", "user": {"login": "attacker"}},
+                {
+                    "id": 42,
+                    "body": f"{STICKY_MARKER}\nold body",
+                    "user": {"login": "github-actions[bot]"},
+                },
+            ]
+        return {"id": 42}
+
+    res = upsert_pr_comment(
+        api_url="https://api.github.com",
+        repository="org/repo",
+        pr_number=7,
+        token="tok",
+        body="## new review",
+        request_fn=fake_request,
+    )
+    assert res["action"] == "updated"
+    assert res["comment_id"] == 42
+    patch_call = next(c for c in calls if c[0] == "PATCH")
+    assert patch_call[1].endswith("/repos/org/repo/issues/comments/42")
+
+    long_md = (
+        "<details><summary>diff</summary>\n\n```diff\n" + ("+line\n" * 400) + "```\n</details>"
+    )
+    truncated = truncate_comment_body(long_md, limit=300)
+    assert len(truncated) <= 300
+    assert truncated.count("```") % 2 == 0
+    assert "</details>" in truncated
+
+    report = tmp_path / "review.md"
+    report.write_text(f"{STICKY_MARKER}\n## clean")
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 9}}))
+    summary = tmp_path / "step_summary.md"
+    monkeypatch.setenv("GITHUB_TOKEN", "readonly-fork-tok")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setattr(
+        "scripts.post_pr_comment.upsert_pr_comment",
+        lambda **kw: (_ for _ in ()).throw(
+            urllib.error.HTTPError("https://api.github.com", 403, "Forbidden", {}, None)
+        ),
+    )
+    assert post_main([str(report)]) == 0
+    assert "## clean" in summary.read_text()
+
+
+def test_post_pr_comment_is_silent_on_clean_pr_and_resolves_existing_comment(tmp_path, monkeypatch):
+    from scripts.post_pr_comment import (
+        STICKY_MARKER,
+        extract_decision,
+        upsert_pr_comment,
+    )
+    from scripts.post_pr_comment import (
+        main as post_main,
+    )
+
+    clean_md = (
+        f"{STICKY_MARKER}\n"
+        "<!-- ca9-decision:pass -->\n"
+        "## ca9 Supply-Chain PR Review — **PASS**\n\n"
+        "No findings.\n"
+    )
+    review_md = (
+        f"{STICKY_MARKER}\n"
+        "<!-- ca9-decision:review -->\n"
+        "## ca9 Supply-Chain PR Review — **REVIEW**\n\n"
+        "- warning\n"
+    )
+    block_md = (
+        f"{STICKY_MARKER}\n"
+        "<!-- ca9-decision:block -->\n"
+        "## ca9 Supply-Chain PR Review — **BLOCK**\n\n"
+        "- blocker\n"
+    )
+
+    # 1. Clean PR with no existing comment -> stay completely silent (zero POSTs)
+    calls = []
+
+    def no_existing_request(url, *, token, method="GET", payload=None):
+        calls.append((method, url, payload))
+        if method == "GET" and url.endswith("/user"):
+            return {"login": "github-actions[bot]"}
+        if method == "GET":
+            return []
+        return {"id": 99}
+
+    res = upsert_pr_comment(
+        api_url="https://api.github.com",
+        repository="org/repo",
+        pr_number=10,
+        token="tok",
+        body=clean_md,
+        request_fn=no_existing_request,
+        comment_on="findings",
+    )
+    assert res["action"] == "skipped"
+    assert res["reason"] == "clean_pr"
+    assert not any(c[0] in ("POST", "PATCH") for c in calls)
+
+    # 2. Clean PR when an earlier push DID leave a sticky comment -> resolve it compactly
+    resolve_calls = []
+
+    def existing_finding_request(url, *, token, method="GET", payload=None):
+        resolve_calls.append((method, url, payload))
+        if method == "GET" and url.endswith("/user"):
+            return {"login": "github-actions[bot]"}
+        if method == "GET":
+            return [
+                {
+                    "id": 77,
+                    "body": f"{STICKY_MARKER}\n<!-- ca9-decision:block -->\n## old block",
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ]
+        return {"id": 77}
+
+    res_resolved = upsert_pr_comment(
+        api_url="https://api.github.com",
+        repository="org/repo",
+        pr_number=10,
+        token="tok",
+        body=clean_md,
+        request_fn=existing_finding_request,
+        comment_on="findings",
+    )
+    assert res_resolved["action"] == "resolved"
+    assert res_resolved["comment_id"] == 77
+    patch_payload = next(c[2] for c in resolve_calls if c[0] == "PATCH")
+    assert "**PASS** (resolved)" in patch_payload["body"]
+    assert "<details><summary>Latest review summary</summary>" in patch_payload["body"]
+
+    # 3. comment-on=block skips review findings when no comment exists, but posts on block
+    calls.clear()
+    res_skip_review = upsert_pr_comment(
+        api_url="https://api.github.com",
+        repository="org/repo",
+        pr_number=10,
+        token="tok",
+        body=review_md,
+        request_fn=no_existing_request,
+        comment_on="block",
+    )
+    assert res_skip_review["action"] == "skipped"
+    assert res_skip_review["reason"] == "below_comment_threshold"
+
+    res_create_block = upsert_pr_comment(
+        api_url="https://api.github.com",
+        repository="org/repo",
+        pr_number=10,
+        token="tok",
+        body=block_md,
+        request_fn=no_existing_request,
+        comment_on="block",
+    )
+    assert res_create_block["action"] == "created"
+
+    # 4. comment-on=always creates a comment even on clean PR
+    calls.clear()
+    res_always = upsert_pr_comment(
+        api_url="https://api.github.com",
+        repository="org/repo",
+        pr_number=10,
+        token="tok",
+        body=clean_md,
+        request_fn=no_existing_request,
+        comment_on="always",
+    )
+    assert res_always["action"] == "created"
+
+    # 5. Malicious snippet deeper in report cannot spoof a PASS decision
+    spoofed_md = (
+        f"{STICKY_MARKER}\n"
+        "<!-- ca9-decision:block -->\n"
+        "## ca9 Supply-Chain PR Review — **BLOCK**\n"
+        "line 4\nline 5\nline 6\nline 7\nline 8\nline 9\n"
+        "<!-- ca9-decision:pass -->\n"
+    )
+    assert extract_decision(spoofed_md) == "block"
+    spoofed_no_header = "## Custom Heading\n" + ("noise\n" * 10) + "<!-- ca9-decision:pass -->\n"
+    assert extract_decision(spoofed_no_header) is None
+
+    # 6. CLI writes clean report to GITHUB_STEP_SUMMARY when skipping PR comment,
+    #    and rejects invalid comment-on values
+    report = tmp_path / "pass.md"
+    report.write_text(clean_md)
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"pull_request": {"number": 12}}))
+    summary = tmp_path / "summary.md"
+    monkeypatch.setenv("GITHUB_TOKEN", "tok")
+    monkeypatch.setenv("GITHUB_REPOSITORY", "org/repo")
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    monkeypatch.setenv("CA9_COMMENT_ON", "findings")
+    monkeypatch.setattr(
+        "scripts.post_pr_comment.upsert_pr_comment",
+        lambda **kw: {
+            "action": "skipped",
+            "comment_id": None,
+            "decision": "pass",
+            "reason": "clean_pr",
+            "response": None,
+        },
+    )
+    assert post_main([str(report)]) == 0
+    assert "**PASS**" in summary.read_text()
+    assert post_main(["--comment-on", "invalid", str(report)]) == 2
+
+    # 7. action.yml exposes comment-on defaulting to findings
+    action = (ROOT / "action.yml").read_text()
+    comment_on_block = action.split("  comment-on:\n", 1)[1].split("\n  policy:", 1)[0]
+    assert "default: findings" in comment_on_block
+    assert "CA9_COMMENT_ON: ${{ inputs.comment-on }}" in action
+
+
+def test_action_pr_review_honors_ignore_paths_input(tmp_path):
+    subprocess.run(["git", "-C", str(tmp_path), "init"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.email", "dev@example.com"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "config", "user.name", "Dev"],
+        check=True,
+        capture_output=True,
+    )
+    (tmp_path / "README.md").write_text("base\n")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "add", "README.md"], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "commit", "-m", "base"],
+        check=True,
+        capture_output=True,
+    )
+    base_sha = subprocess.run(
+        ["git", "-C", str(tmp_path), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    (tmp_path / "examples").mkdir()
+    (tmp_path / "examples" / "requirements.txt").write_text("example-only==1.0.0\n")
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "add", "examples/requirements.txt"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(tmp_path), "commit", "-m", "add example requirements"],
+        check=True,
+        capture_output=True,
+    )
+
+    step, outputs = run_action_step(
+        tmp_path,
+        CA9_COMMAND="pr-review",
+        CA9_BASE_REF=base_sha,
+        CA9_HEAD_REF="HEAD",
+        CA9_OFFLINE="true",
+        CA9_IGNORE_PATHS="examples/**, demos/**",
+        CA9_FORMAT="",
+        CA9_OUTPUT="",
+    )
+    assert step.returncode == 0, step.stderr
+    assert "exit-code=0" in outputs
+    assert "**PASS**" in (tmp_path / "ca9-review.md").read_text()

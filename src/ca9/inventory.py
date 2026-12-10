@@ -27,6 +27,8 @@ from ca9.core.models import (
 )
 from ca9.readers.fyn_lock import read_fyn_lock
 from ca9.readers.package_lock import read_package_lock
+from ca9.readers.pnpm_lock import READER_NAME as PNPM_LOCKFILE
+from ca9.readers.pnpm_lock import read_pnpm_lock
 from ca9.readers.requirements import (
     RequirementReference,
     is_local_location,
@@ -119,12 +121,14 @@ class _RequirementFile:
 
 def build_inventory(repo_path: Path) -> Inventory:
     inventories: list[Inventory] = []
-    fyn_lock_path = repo_path / "fyn.lock"
-    if fyn_lock_path.is_file():
-        inventories.append(read_fyn_lock(repo_path))
-    package_lock_path = repo_path / "package-lock.json"
-    if package_lock_path.is_file():
-        inventories.append(read_package_lock(repo_path))
+    for filename, reader in (
+        ("fyn.lock", read_fyn_lock),
+        ("package-lock.json", read_package_lock),
+        (PNPM_LOCKFILE, read_pnpm_lock),
+    ):
+        lock_path = repo_path / filename
+        if lock_path.is_file() or (filename == PNPM_LOCKFILE and lock_path.is_symlink()):
+            inventories.append(reader(repo_path))
     declared = _declared_dependency_inventory(repo_path)
     if declared.packages:
         inventories.append(declared)
@@ -172,7 +176,7 @@ def inventory_to_table(inventory: Inventory) -> str:
 
 
 def _merge_inventories(repo_path: Path, inventories: list[Inventory]) -> Inventory:
-    package_by_key: dict[str, Package] = {}
+    package_by_occurrence: dict[tuple[str, str], Package] = {}
     source_inputs: list[SourceInput] = []
     warnings: list[str] = []
     edges: list[DependencyEdge] = []
@@ -181,8 +185,13 @@ def _merge_inventories(repo_path: Path, inventories: list[Inventory]) -> Invento
     for inventory in inventories:
         source_inputs.extend(inventory.source_inputs)
         warnings.extend(inventory.warnings)
+        preserve_occurrences = inventory.metadata.get("reader") == PNPM_LOCKFILE
         for package in inventory.packages:
-            package_by_key.setdefault(package.key, package)
+            occurrence = (
+                package.metadata.get("lock_occurrence_id") if preserve_occurrences else None
+            )
+            key = (package.key, occurrence if isinstance(occurrence, str) else "")
+            package_by_occurrence.setdefault(key, package)
         for edge in inventory.dependency_edges:
             edge_key = (
                 edge.parent_key,
@@ -191,6 +200,7 @@ def _merge_inventories(repo_path: Path, inventories: list[Inventory]) -> Invento
                 edge.groups,
                 edge.extras,
                 edge.marker,
+                edge.evidence if preserve_occurrences else (),
             )
             if edge_key in edge_keys:
                 continue
@@ -200,7 +210,7 @@ def _merge_inventories(repo_path: Path, inventories: list[Inventory]) -> Invento
     return Inventory(
         repo_path=str(repo_path),
         source_inputs=tuple(_dedupe_source_inputs(source_inputs)),
-        packages=tuple(sorted(package_by_key.values(), key=lambda package: package.key)),
+        packages=tuple(sorted(package_by_occurrence.values(), key=lambda package: package.key)),
         dependency_edges=tuple(edges),
         warnings=tuple(dict.fromkeys(warnings)),
         metadata={
@@ -248,7 +258,9 @@ def _declared_dependency_inventory(repo_path: Path) -> Inventory:
 
     warnings: tuple[str, ...] = ()
     if not packages:
-        warnings = ("no fyn.lock, package-lock.json, or declared Python dependencies found",)
+        warnings = (
+            "no fyn.lock, package-lock.json, pnpm-lock.yaml, or declared Python dependencies found",
+        )
 
     return Inventory(
         repo_path=str(repo_path),

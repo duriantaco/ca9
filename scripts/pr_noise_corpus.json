@@ -1,0 +1,108 @@
+{
+  "schema_version": "ca9.pr-noise-corpus.v1",
+  "description": "Diverse real-world public OSS corpus spanning npm, pnpm, Yarn, uv, Poetry, pip, monorepos, and GitHub Actions publish workflows for measuring ca9 review false-positive rates before release.",
+  "repos": [
+    {
+      "name": "axios",
+      "url": "https://github.com/axios/axios.git",
+      "ecosystem": "npm",
+      "lockfile": "package-lock.json",
+      "limit": 20,
+      "merges_only": false
+    },
+    {
+      "name": "express",
+      "url": "https://github.com/expressjs/express.git",
+      "ecosystem": "npm",
+      "lockfile": "package-lock.json",
+      "limit": 20,
+      "merges_only": false
+    },
+    {
+      "name": "mocha",
+      "url": "https://github.com/mochajs/mocha.git",
+      "ecosystem": "npm",
+      "lockfile": "package-lock.json",
+      "limit": 20,
+      "merges_only": false
+    },
+    {
+      "name": "vite",
+      "url": "https://github.com/vitejs/vite.git",
+      "ecosystem": "pnpm",
+      "lockfile": "pnpm-lock.yaml",
+      "limit": 20,
+      "merges_only": false,
+      "ignore_paths": ["playground/**"]
+    },
+    {
+      "name": "vitest",
+      "url": "https://github.com/vitest-dev/vitest.git",
+      "ecosystem": "pnpm",
+      "lockfile": "pnpm-lock.yaml",
+      "limit": 20,
+      "merges_only": false,
+      "ignore_paths": ["examples/**"]
+    },
+    {
+      "name": "svelte",
+      "url": "https://github.com/sveltejs/svelte.git",
+      "ecosystem": "pnpm",
+      "lockfile": "pnpm-lock.yaml",
+      "limit": 20,
+      "merges_only": false,
+      "ignore_paths": ["playgrounds/**"]
+    },
+    {
+      "name": "prettier",
+      "url": "https://github.com/prettier/prettier.git",
+      "ecosystem": "yarn",
+      "lockfile": "yarn.lock",
+      "limit": 20,
+      "merges_only": false
+    },
+    {
+      "name": "jest",
+      "url": "https://github.com/jestjs/jest.git",
+      "ecosystem": "yarn",
+      "lockfile": "yarn.lock",
+      "limit": 20,
+      "merges_only": false,
+      "ignore_paths": ["examples/**", "e2e/**"]
+    },
+    {
+      "name": "flask",
+      "url": "https://github.com/pallets/flask.git",
+      "ecosystem": "pypi",
+      "lockfile": "uv.lock / requirements",
+      "limit": 20,
+      "merges_only": false,
+      "ignore_paths": ["examples/**"]
+    },
+    {
+      "name": "pydantic",
+      "url": "https://github.com/pydantic/pydantic.git",
+      "ecosystem": "pypi",
+      "lockfile": "uv.lock",
+      "limit": 20,
+      "merges_only": false
+    },
+    {
+      "name": "poetry",
+      "url": "https://github.com/python-poetry/poetry.git",
+      "ecosystem": "pypi",
+      "lockfile": "poetry.lock",
+      "limit": 20,
+      "merges_only": false
+    },
+    {
+      "name": "fastapi",
+      "url": "https://github.com/fastapi/fastapi.git",
+      "ecosystem": "pypi",
+      "lockfile": "requirements*.txt",
+      "limit": 20,
+      "merges_only": false,
+      "ignore_paths": ["docs_src/**"]
+    }
+  ]
+}

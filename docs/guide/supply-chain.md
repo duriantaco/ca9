@@ -28,7 +28,7 @@ python scripts/incident_replay.py --strict --format table
 
 The fixtures live in `tests/fixtures/incidents/` and currently cover May 2026 npm package
 compromise, PyPI import-time malware, and GitHub token/codebase exfiltration patterns. See
-`docs/proof/incident-coverage.md` for the current matrix.
+[Incident Replay Coverage](../proof/incident-coverage.md) for the current matrix.
 
 ## Demo Fixture
 
@@ -128,15 +128,31 @@ Current blocking rules include:
 - top-level import-time risky behavior
 - npm install lifecycle hooks
 - npm install hooks that shell out, fetch, decode, or eval
+- npm lifecycle hooks that launch heavily obfuscated JavaScript through a separate
+  runtime when both the hook entry point and the launched script fall outside the
+  manifest's explicit package files list
 - npm encoded payload execution, including base64 and hex decoding, `new Function`, and
   dynamically built `require('child_' + 'process')`
 - npm credential harvesting near network or process execution
+- npm credential flows: credential files (SSH, cloud, registry, Kubernetes, Docker, `gh`,
+  wallet key files), credential commands such as `gh auth token`, CI/publish tokens, the
+  whole `process.env`, or wallet key material (`secretKey`, `privateKey`, generated seeds)
+  reaching `fetch`/`axios`/`got`, `http(s).request`, sockets, WebSockets, DNS lookups, or
+  `curl`/`wget` unchanged. Flows are followed through assignments, encoding calls, and one
+  call into a local helper or named static method. ca9 also inspects immediately invoked
+  `Function` bodies constructed from quoted strings. Values sent in authentication fields
+  (`Authorization`, `auth`, TLS `key`/`cert`) and values transformed by calls such as signing,
+  hashing, or parsing fall outside this rule. Upgrade reviews block when a release adds
+  the flow.
 
 Suspicious process execution outside setup/import startup paths is marked for
 investigation, as are install hooks that run a bundled downloader or runtime installer,
 native `.node`/`.so`/`.dll` binaries in npm packages, and files too large to inspect fully
-(the first and last 1 MiB are still scanned). `sha1`/`md5`-only integrity is reported as
-weak evidence rather than a mismatch.
+(the first and last 1 MiB are still scanned). For direct Node lifecycle scripts, ca9
+follows literal local module references and budgets up to 8 MiB per archive for an
+additional credential scan of large targets. npm artifact scans and upgrade reviews
+also inspect TypeScript source linked from declared entry points or lifecycle scripts.
+`sha1`/`md5`-only integrity is reported as weak evidence.
 
 Use this only if you want ca9 to download package artifacts:
 
@@ -499,8 +515,10 @@ Example signal types:
 - `silent-process-execution`
 - `npm-install-script`
 - `npm-install-script-exec`
+- `npm-install-undeclared-obfuscated-code`
 - `npm-encoded-execution`
 - `npm-credential-exfiltration`
+- `npm-credential-network-flow`
 - `denied_license`
 - `unknown_license`
 

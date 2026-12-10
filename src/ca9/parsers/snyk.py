@@ -26,6 +26,8 @@ def _snyk_identifier_values(vuln: dict) -> list[str]:
 
 
 class SnykParser:
+    source_name = "snyk"
+
     def can_parse(self, data: Any) -> bool:
         if isinstance(data, list):
             if data:
