@@ -1,0 +1,185 @@
+{
+  "built_at": "2026-12-12T07:41:51Z",
+  "expires_at": "2026-12-19T07:41:51Z",
+  "malware_counts": {
+    "npm-malware": 239193,
+    "pypi-malware": 17755
+  },
+  "malware_range_counts": {
+    "npm-malware-ranges": 1405,
+    "pypi-malware-ranges": 14
+  },
+  "malware_stats": {
+    "npm-malware": {
+      "bounded_skipped": 806,
+      "cwe506_records": 391,
+      "malicious_records": 226205,
+      "versioned": 15613,
+      "whole_package": 209906,
+      "withdrawn_skipped": 340
+    },
+    "npm-malware-ranges": {
+      "range_unusable": 0,
+      "ranged": 1405
+    },
+    "pypi-malware": {
+      "bounded_skipped": 4,
+      "cwe506_records": 13,
+      "malicious_records": 12207,
+      "versioned": 5804,
+      "whole_package": 6407,
+      "withdrawn_skipped": 25
+    },
+    "pypi-malware-ranges": {
+      "range_unusable": 0,
+      "ranged": 14
+    }
+  },
+  "osv_built_at": "2026-12-12T07:41:51Z",
+  "osv_reason": "the previous OSV data is 16.7h old (rebuild every 6h)",
+  "osv_rebuilt": true,
+  "schema": "ca9.feed.v1",
+  "sentinel": {
+    "npm": {
+      "abandoned": 0,
+      "allowlisted": 0,
+      "budget_hit": false,
+      "checked": 4997,
+      "complete": false,
+      "deferred": 0,
+      "dropped_entries": 0,
+      "elapsed_seconds": 858.7,
+      "entries": 7,
+      "expired_entries": 0,
+      "failed_reasons": {
+        "artifact_too_large": 2
+      },
+      "flagged": 0,
+      "incomplete": 2,
+      "lagging": 0,
+      "metadata_errors": 0,
+      "new_versions": 246,
+      "not_found": 3,
+      "not_reached": 0,
+      "pending": 0,
+      "prereleases_skipped": 134,
+      "reviewed": 111,
+      "run_at": "2026-12-12T07:42:09Z",
+      "unchanged": 4847,
+      "unpublished": 0,
+      "unreviewed": [
+        {
+          "name": "@anthropic-ai/claude-agent-sdk-linux-x64",
+          "reason": "artifact_too_large",
+          "version": "0.3.346"
+        },
+        {
+          "name": "@anthropic-ai/claude-code-linux-x64",
+          "reason": "artifact_too_large",
+          "version": "2.1.346"
+        }
+      ],
+      "watched": 5000,
+      "watermark_source": "previous",
+      "window": {
+        "since": "2026-12-11T14:39:25Z",
+        "until": "2026-12-12T07:22:09Z"
+      }
+    },
+    "pypi": {
+      "abandoned": 2,
+      "allowlisted": 0,
+      "budget_hit": false,
+      "checked": 4998,
+      "complete": false,
+      "deferred": 0,
+      "dropped_entries": 0,
+      "elapsed_seconds": 858.7,
+      "entries": 31,
+      "expired_entries": 1,
+      "failed_reasons": {
+        "artifact_too_large": 8,
+        "timeout": 8
+      },
+      "flagged": 0,
+      "incomplete": 18,
+      "lagging": 0,
+      "metadata_errors": 0,
+      "new_versions": 182,
+      "not_found": 2,
+      "not_reached": 0,
+      "pending": 6,
+      "prereleases_skipped": 50,
+      "reviewed": 122,
+      "run_at": "2026-12-12T07:42:09Z",
+      "unchanged": 4607,
+      "unpublished": 0,
+      "unreviewed": [
+        {
+          "name": "unsloth",
+          "reason": "timeout",
+          "version": "2026.12.6"
+        },
+        {
+          "name": "types-boto3-full",
+          "reason": "timeout",
+          "version": "1.44.22"
+        },
+        {
+          "name": "rerun-sdk",
+          "reason": "artifact_too_large",
+          "version": "0.46.1"
+        },
+        {
+          "name": "aws-cdk-lib",
+          "reason": "artifact_too_large",
+          "version": "2.279.0"
+        },
+        {
+          "name": "tensorflow-text",
+          "reason": "artifact_too_large",
+          "version": "2.22.0"
+        },
+        {
+          "name": "claude-agent-sdk",
+          "reason": "artifact_too_large",
+          "version": "0.2.193"
+        },
+        {
+          "name": "openai-codex-cli-bin",
+          "reason": "artifact_too_large",
+          "version": "0.177.3"
+        },
+        {
+          "name": "warp-lang",
+          "reason": "artifact_too_large",
+          "version": "1.20.1"
+        },
+        {
+          "name": "litellm",
+          "reason": "artifact_too_large",
+          "version": "1.112.5"
+        },
+        {
+          "name": "litellm",
+          "reason": "artifact_too_large",
+          "version": "1.113.3"
+        }
+      ],
+      "watched": 5000,
+      "watermark_source": "previous",
+      "window": {
+        "since": "2026-12-11T14:39:25Z",
+        "until": "2026-12-12T07:22:09Z"
+      }
+    }
+  },
+  "sources": {
+    "PyPI": "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip",
+    "npm": "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip"
+  },
+  "suspicious_counts": {
+    "npm-suspicious": 7,
+    "pypi-suspicious": 31
+  }
+}
