@@ -183,16 +183,107 @@ def _extract_main_blocks(
     return results
 
 
+def _resolve_type_name(
+    expr: ast.expr | None,
+    index: FileSymbolIndex,
+    module_name: str,
+    local_classes: set[str],
+) -> str | None:
+    if expr is None:
+        return None
+    resolved = _resolve_call_fqname(expr, index)
+    if resolved:
+        return resolved
+    if isinstance(expr, ast.Name) and expr.id in local_classes:
+        return f"{module_name}.{expr.id}" if module_name else expr.id
+    if isinstance(expr, ast.Subscript):
+        if isinstance(expr.value, ast.Name) and expr.value.id == "Optional":
+            return _resolve_type_name(expr.slice, index, module_name, local_classes)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.BitOr):
+        if isinstance(expr.right, ast.Constant) and expr.right.value is None:
+            return _resolve_type_name(expr.left, index, module_name, local_classes)
+        if isinstance(expr.left, ast.Constant) and expr.left.value is None:
+            return _resolve_type_name(expr.right, index, module_name, local_classes)
+    return None
+
+
 def _extract_calls_in_function(
     func_node: ast.AST,
     index: FileSymbolIndex,
+    *,
+    enclosing_class: str | None = None,
+    module_name: str = "",
+    local_classes: set[str] | None = None,
 ) -> list[str]:
+    """Extract calls using Jarvis-style function-scoped receiver type tracking."""
+    classes = local_classes or set()
+    local_types: dict[str, str] = {}
+
+    if isinstance(func_node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        all_args = [
+            *func_node.args.posonlyargs,
+            *func_node.args.args,
+            *func_node.args.kwonlyargs,
+        ]
+        if enclosing_class and all_args:
+            first_arg = all_args[0].arg
+            if first_arg in ("self", "cls"):
+                local_types[first_arg] = (
+                    f"{module_name}.{enclosing_class}" if module_name else enclosing_class
+                )
+        for arg in all_args:
+            tname = _resolve_type_name(arg.annotation, index, module_name, classes)
+            if tname:
+                local_types[arg.arg] = tname
+
+    # Collect direct constructor/annotation/with bindings inside the function body
+    body_stmts = getattr(func_node, "body", [])
+    for stmt in body_stmts:
+        if isinstance(stmt, ast.Assign):
+            inferred: str | None = None
+            if isinstance(stmt.value, ast.Call):
+                inferred = _resolve_type_name(stmt.value.func, index, module_name, classes)
+            elif isinstance(stmt.value, ast.Name) and stmt.value.id in local_types:
+                inferred = local_types[stmt.value.id]
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    if inferred:
+                        local_types[target.id] = inferred
+                    else:
+                        local_types.pop(target.id, None)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            inferred = None
+            if isinstance(stmt.value, ast.Call):
+                inferred = _resolve_type_name(stmt.value.func, index, module_name, classes)
+            if inferred is None:
+                inferred = _resolve_type_name(stmt.annotation, index, module_name, classes)
+            if inferred:
+                local_types[stmt.target.id] = inferred
+            else:
+                local_types.pop(stmt.target.id, None)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                if isinstance(item.optional_vars, ast.Name) and isinstance(
+                    item.context_expr, ast.Call
+                ):
+                    inferred = _resolve_type_name(
+                        item.context_expr.func, index, module_name, classes
+                    )
+                    if inferred:
+                        local_types[item.optional_vars.id] = inferred
+
     calls: list[str] = []
     for node in ast.walk(func_node):
         if isinstance(node, ast.Call):
             resolved = _resolve_call_fqname(node.func, index)
             if resolved:
                 calls.append(resolved)
+            elif (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id in local_types
+            ):
+                calls.append(f"{local_types[node.func.value.id]}.{node.func.attr}")
             elif isinstance(node.func, ast.Name):
                 calls.append(node.func.id)
     return calls
@@ -274,22 +365,29 @@ def build_call_graph(
     all_qnames = set(graph.nodes.keys())
 
     for _file_path, module_name, _source, tree, index in file_data:
+        local_classes = {n.name for n in ast.iter_child_nodes(tree) if isinstance(n, ast.ClassDef)}
         for node in ast.iter_child_nodes(tree):
-            func_nodes: list[tuple[str, ast.AST]] = []
+            func_nodes: list[tuple[str, ast.AST, str | None]] = []
 
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 qname = _qualified_function_name(module_name, None, node.name)
-                func_nodes.append((qname, node))
+                func_nodes.append((qname, node, None))
             elif isinstance(node, ast.ClassDef):
                 for item in ast.iter_child_nodes(node):
                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
                         qname = _qualified_function_name(module_name, node.name, item.name)
-                        func_nodes.append((qname, item))
+                        func_nodes.append((qname, item, node.name))
             elif _is_main_block(node):
-                func_nodes.append((f"{module_name}.__main__", node))
+                func_nodes.append((f"{module_name}.__main__", node, None))
 
-            for qname, func_node in func_nodes:
-                raw_calls = _extract_calls_in_function(func_node, index)
+            for qname, func_node, enclosing_class in func_nodes:
+                raw_calls = _extract_calls_in_function(
+                    func_node,
+                    index,
+                    enclosing_class=enclosing_class,
+                    module_name=module_name,
+                    local_classes=local_classes,
+                )
                 for raw in raw_calls:
                     resolved = _resolve_callee(raw, index, module_name, all_qnames)
                     if resolved and resolved != qname:

@@ -13,7 +13,12 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any
 
-from ca9.analyzers.js_flow import SecretFlow, find_secret_flow, mask_javascript
+from ca9.analyzers.js_flow import (
+    SecretFlow,
+    extract_taint_slice,
+    find_secret_flow,
+    mask_javascript,
+)
 from ca9.analyzers.npm_process import local_process_script_paths
 from ca9.analyzers.npm_runtime import (
     is_typescript_source,
@@ -2173,7 +2178,14 @@ def _npm_credential_flow_findings(
     flow = _find_npm_secret_flow(text)
     if flow is None:
         return []
-    details = {**(extra or {}), "credential_source": flow.source, "network_sink": flow.sink}
+    taint_slice = extract_taint_slice(text, flow)
+    details = {
+        **(extra or {}),
+        "credential_source": flow.source,
+        "network_sink": flow.sink,
+        "taint_flow": f"{flow.source} -> {flow.sink}",
+        **({"taint_slice": list(taint_slice)} if taint_slice else {}),
+    }
     return [_finding(snapshot, file, text, _NPM_CREDENTIAL_FLOW_RULE, flow.offset, details)]
 
 

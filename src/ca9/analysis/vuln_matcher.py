@@ -109,9 +109,10 @@ class CommitFetchResult:
     status: str  # "ok", "no_ref", "fetch_failed", "rate_limited"
     files: list[str] = field(default_factory=list)
     warning: str = ""
+    patches: dict[str, str] = field(default_factory=dict)
 
 
-def _read_commit_cache(owner_repo: str, sha: str) -> list[str] | None:
+def _read_commit_cache(owner_repo: str, sha: str) -> tuple[list[str], dict[str, str]] | None:
     safe_key = f"{owner_repo.replace('/', '_')}_{sha[:12]}"
     path = _COMMIT_CACHE_DIR / f"{safe_key}.json"
     if not path.exists():
@@ -119,16 +120,33 @@ def _read_commit_cache(owner_repo: str, sha: str) -> list[str] | None:
     try:
         if time.time() - path.stat().st_mtime > _COMMIT_CACHE_TTL:
             return None
-        return json.loads(path.read_text())
+        raw = json.loads(path.read_text())
+        if isinstance(raw, list):
+            return [str(x) for x in raw], {}
+        if isinstance(raw, dict):
+            files = [str(x) for x in raw.get("files", [])]
+            patches = {
+                str(k): str(v)
+                for k, v in (raw.get("patches") or {}).items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+            return files, patches
+        return None
     except (OSError, json.JSONDecodeError):
         return None
 
 
-def _write_commit_cache(owner_repo: str, sha: str, files: list[str]) -> None:
+def _write_commit_cache(
+    owner_repo: str,
+    sha: str,
+    files: list[str],
+    patches: dict[str, str] | None = None,
+) -> None:
     try:
         _COMMIT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
         safe_key = f"{owner_repo.replace('/', '_')}_{sha[:12]}"
-        (_COMMIT_CACHE_DIR / f"{safe_key}.json").write_text(json.dumps(files))
+        payload = {"files": files, "patches": patches or {}}
+        (_COMMIT_CACHE_DIR / f"{safe_key}.json").write_text(json.dumps(payload))
     except OSError:
         pass
 
@@ -136,7 +154,8 @@ def _write_commit_cache(owner_repo: str, sha: str, files: list[str]) -> None:
 def _fetch_commit_files(owner_repo: str, sha: str) -> CommitFetchResult:
     cached = _read_commit_cache(owner_repo, sha)
     if cached is not None:
-        return CommitFetchResult(status="ok", files=cached)
+        cached_files, cached_patches = cached
+        return CommitFetchResult(status="ok", files=cached_files, patches=cached_patches)
 
     url = f"https://api.github.com/repos/{owner_repo}/commits/{sha}"
     headers = {
@@ -168,9 +187,123 @@ def _fetch_commit_files(owner_repo: str, sha: str) -> CommitFetchResult:
             warning=f"Failed to fetch {owner_repo}/commit/{sha[:8]}: {exc}",
         )
 
-    files = [f["filename"] for f in data.get("files", []) if "filename" in f]
-    _write_commit_cache(owner_repo, sha, files)
-    return CommitFetchResult(status="ok", files=files)
+    raw_files = data.get("files", [])
+    files = [f["filename"] for f in raw_files if isinstance(f, dict) and "filename" in f]
+    patches = {
+        f["filename"]: f["patch"]
+        for f in raw_files
+        if isinstance(f, dict)
+        and isinstance(f.get("filename"), str)
+        and isinstance(f.get("patch"), str)
+        and f["filename"].endswith(".py")
+    }
+    _write_commit_cache(owner_repo, sha, files, patches)
+    return CommitFetchResult(status="ok", files=files, patches=patches)
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@[^@]*@@\s*(?P<ctx>.+?)\s*$")
+_DEF_DECL_RE = re.compile(r"^(?P<indent>[ \t]*)(?:async\s+)?def\s+(?P<name>[A-Za-z_]\w*)\s*\(")
+_CLASS_DECL_RE = re.compile(r"^(?P<indent>[ \t]*)class\s+(?P<name>[A-Za-z_]\w*)\b")
+_IGNORED_PATCH_SYMBOLS = frozenset(
+    {
+        "__repr__",
+        "__str__",
+        "__hash__",
+        "__eq__",
+        "__ne__",
+        "__lt__",
+        "__le__",
+        "__gt__",
+        "__ge__",
+        "__bool__",
+        "__len__",
+        "__dir__",
+        "__sizeof__",
+    }
+)
+
+
+def _extract_symbols_from_patch(patch: str) -> tuple[str, ...]:
+    """Extract modified Python function, class, and method names from a unified diff patch."""
+    if not patch:
+        return ()
+
+    symbols: set[str] = set()
+    enclosing_class: str | None = None
+    enclosing_class_indent: int = -1
+
+    for raw_line in patch.splitlines():
+        hunk = _HUNK_HEADER_RE.match(raw_line)
+        if hunk:
+            ctx = hunk.group("ctx")
+            cls_m = _CLASS_DECL_RE.match(ctx)
+            def_m = _DEF_DECL_RE.match(ctx)
+            if cls_m:
+                enclosing_class = cls_m.group("name")
+                enclosing_class_indent = len(cls_m.group("indent").expandtabs(4))
+                if not enclosing_class.startswith("Test"):
+                    symbols.add(enclosing_class)
+            elif def_m:
+                enclosing_class = None
+                enclosing_class_indent = -1
+                fn_name = def_m.group("name")
+                if fn_name not in _IGNORED_PATCH_SYMBOLS and not fn_name.startswith("test_"):
+                    symbols.add(fn_name)
+            else:
+                enclosing_class = None
+                enclosing_class_indent = -1
+            continue
+
+        if not raw_line:
+            continue
+
+        prefix = raw_line[0]
+        if prefix not in (" ", "+", "-"):
+            continue
+        if raw_line.startswith(("+++", "---")):
+            continue
+
+        body = raw_line[1:]
+        cls_m = _CLASS_DECL_RE.match(body)
+        if cls_m:
+            cname = cls_m.group("name")
+            cindent = len(cls_m.group("indent").expandtabs(4))
+            enclosing_class = cname
+            enclosing_class_indent = cindent
+            if prefix in ("+", "-") and not cname.startswith("Test"):
+                symbols.add(cname)
+            continue
+
+        def_m = _DEF_DECL_RE.match(body)
+        if def_m:
+            fname = def_m.group("name")
+            findent = len(def_m.group("indent").expandtabs(4))
+            if findent == 0:
+                enclosing_class = None
+                enclosing_class_indent = -1
+            if (
+                prefix in ("+", "-")
+                and fname not in _IGNORED_PATCH_SYMBOLS
+                and not fname.startswith("test_")
+            ):
+                if enclosing_class and findent > enclosing_class_indent:
+                    symbols.add(f"{enclosing_class}.{fname}")
+                else:
+                    symbols.add(fname)
+            continue
+
+        if prefix in ("+", "-") and body.strip():
+            # Track non-empty top-level code clearing an enclosing class header
+            if len(body) - len(body.lstrip(" \t")) == 0:
+                enclosing_class = None
+                enclosing_class_indent = -1
+
+    return tuple(sorted(symbols))
+
+
+def _file_path_to_submodule(fp: str, import_name: str) -> str | None:
+    submodules = _file_paths_to_submodules([fp], import_name)
+    return submodules[0] if submodules else None
 
 
 def _file_paths_to_submodules(
@@ -236,6 +369,7 @@ def _match_commits(
 
     all_submodules: set[str] = set()
     file_hints: set[str] = set()
+    affected_symbols: set[str] = set()
     fetch_warnings: list[str] = []
 
     for ref in vuln.references:
@@ -262,6 +396,12 @@ def _match_commits(
                     basename = fp
                 if not basename.startswith("test_") and basename != "conftest.py":
                     file_hints.add(basename)
+                    patch_text = result.patches.get(fp)
+                    if patch_text:
+                        submod = _file_path_to_submodule(fp, import_name)
+                        if submod:
+                            for sym in _extract_symbols_from_patch(patch_text):
+                                affected_symbols.add(f"{submod}.{sym}")
 
     if all_submodules:
         base_confidence = 90
@@ -281,6 +421,7 @@ def _match_commits(
             confidence=conf_str,
             extraction_source="commit_analysis",
             warnings=tuple(fetch_warnings),
+            affected_symbols=tuple(sorted(affected_symbols)),
         )
 
     return None

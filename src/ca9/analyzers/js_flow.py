@@ -27,6 +27,8 @@ Propagation
 
 from __future__ import annotations
 
+import base64
+import binascii
 import bisect
 import re
 from dataclasses import dataclass
@@ -264,6 +266,22 @@ class SecretFlow:
     sink: str
 
 
+def extract_taint_slice(text: str, flow: SecretFlow, *, max_lines: int = 4) -> tuple[str, ...]:
+    """Return a compact source-to-sink code slice around ``flow`` for receipt/agent triage."""
+    lines = text.splitlines()
+    if not lines:
+        return ()
+    sink_idx = min(text.count("\n", 0, max(0, flow.offset)), len(lines) - 1)
+    start = max(0, sink_idx - (max_lines - 1))
+    end = min(len(lines), sink_idx + 1)
+    excerpt: list[str] = []
+    for idx in range(start, end):
+        line = lines[idx].strip()
+        if line:
+            excerpt.append(f"L{idx + 1}: {line[:160]}")
+    return tuple(excerpt)
+
+
 @dataclass(frozen=True)
 class _Region:
     start: int
@@ -271,13 +289,193 @@ class _Region:
     seeds: frozenset[str]
 
 
+_DEOBF_TRIGGER_RE = re.compile(
+    r"fromCharCode|\batob\s*\(|Buffer\.from\s*\(|\.\s*join\s*\(|"
+    r"""['"]\s*\+\s*['"]|\[\s*['"][A-Za-z_$][\w$]*['"]\s*\]"""
+)
+_FROM_CHAR_CODE_RE = re.compile(
+    r"String\s*\.\s*fromCharCode\s*\(\s*((?:0[xX][0-9a-fA-F]+|\d+)"
+    r"(?:\s*,\s*(?:0[xX][0-9a-fA-F]+|\d+)){0,255})\s*\)"
+)
+_ATOB_LITERAL_RE = re.compile(r"(?<![\w$.])atob\s*\(\s*(['\"])([A-Za-z0-9+/=\s]{4,512})\1\s*\)")
+_BUFFER_DECODE_LITERAL_RE = re.compile(
+    r"Buffer\s*\.\s*from\s*\(\s*(['\"])([A-Za-z0-9+/=\s]{4,512})\1\s*,\s*"
+    r"(['\"])(base64|hex)\3\s*\)\s*\.\s*toString\s*\(\s*(?:(['\"])utf-?8\5\s*)?\)"
+)
+_ARRAY_JOIN_RE = re.compile(
+    r"\[\s*((?:['\"][^'\"\\\r\n]{0,64}['\"]\s*,\s*){1,63}['\"][^'\"\\\r\n]{0,64}['\"]\s*,?)\s*\]"
+    r"\s*\.\s*join\s*\(\s*(['\"])([^'\"\\\r\n]{0,8})\2\s*\)"
+)
+_ARRAY_STR_ITEM_RE = re.compile(r"(['\"])([^'\"\\\r\n]{0,64})\1")
+_STR_CONCAT_RE = re.compile(r"(['\"])([^'\"\\\r\n]{0,128})\1\s*\+\s*(['\"])([^'\"\\\r\n]{0,128})\3")
+_COMPUTED_PROP_RE = re.compile(
+    r"(?<=[A-Za-z0-9_$)])\s*\[\s*(['\"])([A-Za-z_$][A-Za-z0-9_$]{1,40})\1\s*\]"
+)
+_MAX_DEOBF_BYTES = 512 * 1024
+
+
+def _quote_js_string(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n").replace("\r", "\\r")
+    )
+    return f"'{escaped}'"
+
+
+def _is_printable_text(value: str) -> bool:
+    if not value or len(value) > 512:
+        return False
+    return all(ch == "\n" or ch == "\r" or ch == "\t" or 32 <= ord(ch) <= 126 for ch in value)
+
+
+def _may_have_folded_js_literals(text: str) -> bool:
+    return len(text) <= _MAX_DEOBF_BYTES and bool(_DEOBF_TRIGGER_RE.search(text))
+
+
+def _preserve_newlines(original: str, replacement: str) -> str:
+    nl = original.count("\n")
+    return replacement + ("\n" * nl) if nl else replacement
+
+
+def _offset_for_line(text: str, line_index: int) -> int:
+    if line_index <= 0:
+        return 0
+    pos = 0
+    for _ in range(line_index):
+        nxt = text.find("\n", pos)
+        if nxt < 0:
+            return len(text)
+        pos = nxt + 1
+    return pos
+
+
+def deobfuscate_js_literals(text: str) -> str:
+    """Deterministically fold static JS string constructions without executing code.
+
+    Resolves ``String.fromCharCode(...)``, literal ``atob(...)`` / ``Buffer.from(..., 'base64'|'hex').toString()``,
+    literal ``['a', 'b'].join('sep')``, adjacent literal concatenations ``'a' + 'b'``,
+    and computed identifier property access ``obj['prop'] -> obj.prop``.
+    Preserves line count so line-level locations map back cleanly to ``text``.
+    """
+    if not _may_have_folded_js_literals(text):
+        return text
+
+    folded = text
+
+    def _fold_charcode(match: re.Match[str]) -> str:
+        raw_nums = match.group(1).split(",")
+        chars: list[str] = []
+        for item in raw_nums:
+            tok = item.strip()
+            try:
+                code = int(tok, 16) if tok.lower().startswith("0x") else int(tok, 10)
+            except ValueError:
+                return match.group(0)
+            if not (0 <= code <= 0x10FFFF):
+                return match.group(0)
+            chars.append(chr(code))
+        decoded = "".join(chars)
+        return (
+            _preserve_newlines(match.group(0), _quote_js_string(decoded))
+            if _is_printable_text(decoded)
+            else match.group(0)
+        )
+
+    if "fromCharCode" in folded:
+        folded = _FROM_CHAR_CODE_RE.sub(_fold_charcode, folded)
+
+    def _fold_atob(match: re.Match[str]) -> str:
+        payload = re.sub(r"\s+", "", match.group(2))
+        try:
+            raw = base64.b64decode(payload, validate=True)
+            decoded = raw.decode("utf-8")
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            return match.group(0)
+        return (
+            _preserve_newlines(match.group(0), _quote_js_string(decoded))
+            if _is_printable_text(decoded)
+            else match.group(0)
+        )
+
+    if "atob" in folded:
+        folded = _ATOB_LITERAL_RE.sub(_fold_atob, folded)
+
+    def _fold_buffer(match: re.Match[str]) -> str:
+        payload = re.sub(r"\s+", "", match.group(2))
+        enc = match.group(4).lower()
+        try:
+            raw = (
+                base64.b64decode(payload, validate=True)
+                if enc == "base64"
+                else bytes.fromhex(payload)
+            )
+            decoded = raw.decode("utf-8")
+        except (binascii.Error, ValueError, UnicodeDecodeError):
+            return match.group(0)
+        return (
+            _preserve_newlines(match.group(0), _quote_js_string(decoded))
+            if _is_printable_text(decoded)
+            else match.group(0)
+        )
+
+    if "Buffer.from" in folded:
+        folded = _BUFFER_DECODE_LITERAL_RE.sub(_fold_buffer, folded)
+
+    def _fold_join(match: re.Match[str]) -> str:
+        items = [m.group(2) for m in _ARRAY_STR_ITEM_RE.finditer(match.group(1))]
+        sep = match.group(3)
+        joined = sep.join(items)
+        return (
+            _preserve_newlines(match.group(0), _quote_js_string(joined))
+            if _is_printable_text(joined)
+            else match.group(0)
+        )
+
+    if ".join(" in folded or ". join(" in folded:
+        folded = _ARRAY_JOIN_RE.sub(_fold_join, folded)
+
+    # Fold multi-part string concatenations ('a' + 'b' + 'c') across bounded passes.
+    for _ in range(4):
+        next_folded = _STR_CONCAT_RE.sub(
+            lambda m: _preserve_newlines(m.group(0), _quote_js_string(m.group(2) + m.group(4))),
+            folded,
+        )
+        if next_folded == folded:
+            break
+        folded = next_folded
+
+    # Normalize computed identifier property access (process['env'] -> process.env,
+    # globalThis['fetch'] -> globalThis.fetch, fs['readFileSync'] -> fs.readFileSync).
+    folded = _COMPUTED_PROP_RE.sub(
+        lambda m: _preserve_newlines(m.group(0), f".{m.group(2)}"), folded
+    )
+
+    return folded
+
+
 def find_secret_flow(text: str) -> SecretFlow | None:
     """Return the first credential-to-network flow in ``text``, if any."""
-    if not any(hint in text for hint in _SOURCE_HINTS):
-        return None
-    if not any(hint in text for hint in _SINK_HINTS):
-        return None
-    return _Analysis(text).run()
+    if any(hint in text for hint in _SOURCE_HINTS) and any(hint in text for hint in _SINK_HINTS):
+        flow = _Analysis(text).run()
+        if flow is not None:
+            return flow
+
+    if _may_have_folded_js_literals(text):
+        folded = deobfuscate_js_literals(text)
+        if (
+            folded != text
+            and any(hint in folded for hint in _SOURCE_HINTS)
+            and any(hint in folded for hint in _SINK_HINTS)
+        ):
+            flow = _Analysis(folded).run()
+            if flow is not None:
+                line_idx = folded.count("\n", 0, flow.offset)
+                return SecretFlow(
+                    offset=_offset_for_line(text, line_idx),
+                    source=flow.source,
+                    sink=flow.sink,
+                )
+
+    return None
 
 
 def mask_javascript(text: str) -> str:

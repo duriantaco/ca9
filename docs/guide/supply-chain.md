@@ -138,12 +138,25 @@ Current blocking rules include:
   wallet key files), credential commands such as `gh auth token`, CI/publish tokens, the
   whole `process.env`, or wallet key material (`secretKey`, `privateKey`, generated seeds)
   reaching `fetch`/`axios`/`got`, `http(s).request`, sockets, WebSockets, DNS lookups, or
-  `curl`/`wget` unchanged. Flows are followed through assignments, encoding calls, and one
-  call into a local helper or named static method. ca9 also inspects immediately invoked
-  `Function` bodies constructed from quoted strings. Values sent in authentication fields
-  (`Authorization`, `auth`, TLS `key`/`cert`) and values transformed by calls such as signing,
-  hashing, or parsing fall outside this rule. Upgrade reviews block when a release adds
-  the flow.
+  `curl`/`wget` unchanged. Flows are followed through assignments, encoding calls, one
+  call into a local helper or named static method, and a bounded zero-execution JS literal
+  folding pre-pass (`String.fromCharCode`, literal `atob`/`Buffer.from`, `[...].join()`,
+  string concatenation, and computed identifier access such as `process['en' + 'v']`).
+  Findings attach a `taint_flow` (`source -> sink`) and compact `taint_slice` line receipt
+  for reviewers and MCP agents. ca9 also inspects immediately invoked `Function` bodies
+  constructed from quoted strings. Values sent in authentication fields (`Authorization`,
+  `auth`, TLS `key`/`cert`) and values transformed by calls such as signing, hashing, or
+  parsing fall outside this rule. Upgrade reviews block when a release adds the flow, adds
+  an undeclared outbound host next to CI/publish secret tokens or credential files (including
+  folded JS URLs), or hardcodes a new external `bcc` email recipient.
+- Coding-agent slopsquatting & DTM metadata guardrails (`ca9 guard`): blocks missing/hallucinated
+  packages (annotating cross-registry confusion when the name is established on the opposite
+  registry), blocks cross-registry slopsquats (`new`/`thin_history` packages matching an
+  established package on npm $\leftrightarrow$ PyPI), blocks unestablished two-library name
+  conflations (e.g. `requests-httpx`) while keeping established integrations quiet, and
+  performs bidirectional GitHub source-repo verification on `new`/`thin_history` packages
+  (blocking spoofed repository URLs whose root non-monorepo manifest declares a different
+  package name).
 
 Suspicious process execution outside setup/import startup paths is marked for
 investigation, as are install hooks that run a bundled downloader or runtime installer,

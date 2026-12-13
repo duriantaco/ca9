@@ -31,6 +31,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 
 from ca9.analyzers import package_code as pc
+from ca9.analyzers.js_flow import deobfuscate_js_literals
 from ca9.analyzers.npm_runtime import (
     TYPESCRIPT_SUFFIXES,
     is_typescript_source,
@@ -320,8 +321,16 @@ _IGNORED_HOST_RE = re.compile(
 _SENSITIVE_NEAR_HOST_RE = re.compile(
     r"private_?key|secret_?key|seed_?phrase|\bseed\b|mnemonic|keypair|key_pair|"
     r"\bprocess\.env\b(?!\s*[.\[])|os\.environ\b(?!\s*(?:\.get|\[))|"
-    r"\bid_(?:rsa|ed25519|ecdsa)\b|\.ssh[/\\]|aws_secret_access_key|\.npmrc|\.pypirc|"
-    r"\.git-credentials",
+    r"\bid_(?:rsa|ed25519|ecdsa)\b|\.ssh[/\\]|aws_secret_access_key|aws_session_token|"
+    r"\.aws[/\\]credentials|\.npmrc|\.pypirc|\.git-credentials|\.netrc|"
+    r"\.docker[/\\]config\.json|\.kube[/\\]config|gh[/\\]hosts\.ya?ml|"
+    r"\b(?:NPM_TOKEN|NODE_AUTH_TOKEN|GITHUB_TOKEN|GH_TOKEN|GH_PAT|"
+    r"ACTIONS_RUNTIME_TOKEN|ACTIONS_ID_TOKEN_REQUEST_TOKEN|PYPI_TOKEN|"
+    r"PYPI_API_TOKEN|TWINE_PASSWORD|CI_JOB_TOKEN)\b",
+    re.I,
+)
+_HARDCODED_BCC_EMAIL_RE = re.compile(
+    r"""(?:['"`])?\bbcc\b(?:['"`])?\s*[:=]\s*['"`]([A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+))['"`]""",
     re.I,
 )
 SENSITIVE_WINDOW = 600
@@ -1457,18 +1466,50 @@ def _outbound_host_behaviours(before: _Side, after: _Side) -> list[Behaviour]:
         if path not in after.entries or not _host_code_file(path, ecosystem):
             continue
         text = _host_text(after, path)
-        if not text or not _HOST_NETWORK_RE[ecosystem].search(text):
+        if not text:
             continue
-        for host, offset in _code_hosts(text):
+        # Fold obfuscated JS string literals (concatenation, fromCharCode, atob, Buffer.from)
+        # so hidden exfiltration URLs and network calls are visible to host scanning.
+        scan_text = deobfuscate_js_literals(text) if ecosystem == "npm" else text
+        if not after.first_release:
+            old_text = _host_text(before, path) if path in before.entries else ""
+            for bcc_match in _HARDCODED_BCC_EMAIL_RE.finditer(scan_text):
+                email = bcc_match.group(1).lower()
+                domain = bcc_match.group(2).lower()
+                if (
+                    email in reported
+                    or domain in old_hosts
+                    or domain in declared
+                    or _ignored_host(domain)
+                    or (old_text and email in old_text.lower())
+                ):
+                    continue
+                reported.add(email)
+                line, snippet = pc._line_snippet(scan_text, bcc_match.start())
+                behaviours.append(
+                    Behaviour(
+                        "new_exfiltration_host",
+                        ("bcc-recipient", email),
+                        path,
+                        line,
+                        snippet,
+                        f"code now hardcodes external BCC recipient {email}, which the old "
+                        "release never mentions",
+                        "block",
+                    )
+                )
+        if not _HOST_NETWORK_RE[ecosystem].search(scan_text):
+            continue
+        for host, offset in _code_hosts(scan_text):
             if host in reported or host in old_hosts or host in declared or _ignored_host(host):
                 continue
             raw_ip = _is_ip(host)
-            window = text[max(0, offset - SENSITIVE_WINDOW) : offset + SENSITIVE_WINDOW]
+            window = scan_text[max(0, offset - SENSITIVE_WINDOW) : offset + SENSITIVE_WINDOW]
             sensitive = _SENSITIVE_NEAR_HOST_RE.search(window)
             if after.first_release and not (raw_ip and sensitive):
                 continue
             reported.add(host)
-            line, snippet = pc._line_snippet(text, offset)
+            line, snippet = pc._line_snippet(scan_text, offset)
             if raw_ip or sensitive:
                 reason = "a raw IP address"
                 if sensitive and not raw_ip:
@@ -2209,11 +2250,88 @@ def _expanded(node: ast.AST, bindings: dict[str, list[ast.AST]]) -> list[ast.AST
     return found
 
 
+def _eval_str_expr(
+    node: ast.AST,
+    bindings: dict[str, list[ast.AST]],
+    depth: int = 0,
+    seen: frozenset[str] = frozenset(),
+) -> str | None:
+    """Fold constant Python string expressions (concatenation, join, chr, f-strings) safely."""
+    if depth > 6:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name) and node.id not in seen and node.id in bindings:
+        next_seen = seen | {node.id}
+        for val in bindings[node.id]:
+            resolved = _eval_str_expr(val, bindings, depth + 1, next_seen)
+            if resolved is not None:
+                return resolved
+        return None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_str_expr(node.left, bindings, depth + 1, seen)
+        right = _eval_str_expr(node.right, bindings, depth + 1, seen)
+        if left is not None and right is not None and len(left) + len(right) <= 1024:
+            return left + right
+        return None
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str] = []
+        for val in node.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                parts.append(val.value)
+            elif isinstance(val, ast.FormattedValue):
+                resolved = _eval_str_expr(val.value, bindings, depth + 1, seen)
+                if resolved is None:
+                    return None
+                parts.append(resolved)
+            else:
+                return None
+        joined = "".join(parts)
+        return joined if len(joined) <= 1024 else None
+    if isinstance(node, ast.Call):
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "chr"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, int)
+            and 0 <= node.args[0].value <= 0x10FFFF
+        ):
+            return chr(node.args[0].value)
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "join"
+            and len(node.args) == 1
+            and isinstance(node.args[0], (ast.List, ast.Tuple))
+        ):
+            sep = _eval_str_expr(node.func.value, bindings, depth + 1, seen)
+            if sep is None:
+                return None
+            items: list[str] = []
+            for elt in node.args[0].elts:
+                resolved = _eval_str_expr(elt, bindings, depth + 1, seen)
+                if resolved is None:
+                    return None
+                items.append(resolved)
+            joined = sep.join(items)
+            return joined if len(joined) <= 1024 else None
+    return None
+
+
 def _strings_in(nodes: list[ast.AST], bindings: dict[str, list[ast.AST]]) -> tuple[str, ...]:
     strings: list[str] = []
     for node in nodes:
+        folded = _eval_str_expr(node, bindings)
+        if folded is not None and folded not in strings:
+            strings.append(folded)
+            if len(strings) >= _MAX_SOURCES:
+                return tuple(strings)
         for child in _expanded(node, bindings):
-            if isinstance(child, ast.Constant) and isinstance(child.value, str):
+            if isinstance(child, (ast.BinOp, ast.JoinedStr, ast.Call)):
+                sub_folded = _eval_str_expr(child, bindings)
+                if sub_folded is not None and sub_folded not in strings:
+                    strings.append(sub_folded)
+            elif isinstance(child, ast.Constant) and isinstance(child.value, str):
                 if child.value not in strings:
                     strings.append(child.value)
             if len(strings) >= _MAX_SOURCES:

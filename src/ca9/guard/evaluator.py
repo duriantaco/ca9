@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import re
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -9,9 +13,16 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from urllib.parse import urlparse
 
+from packaging.utils import canonicalize_name
+
 from ca9 import api
 from ca9.agent_config import impersonation
 from ca9.guard.parser import PackageIntent, extract_package_intents
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # pragma: no cover - Python < 3.11
+    import tomli as tomllib
 
 GUARD_SCHEMA = "ca9.guard.v1"
 
@@ -72,6 +83,253 @@ _ESTABLISHED_ECOSYSTEM_BRAND_ALLOWLIST: dict[str, frozenset[str]] = {
         }
     ),
 }
+
+
+# Iconic ecosystem library names (len >= 4, non-generic) used to detect
+# LLM package-name conflations (e.g. "react-codeshift", "requests-httpx")
+# ONLY on unestablished ("new" / "thin_history") packages so legitimate
+# established integration packages never trigger false positives.
+_CONFLATION_ANCHORS: dict[str, frozenset[str]] = {
+    "pypi": frozenset(
+        {
+            "aiohttp",
+            "alembic",
+            "anthropic",
+            "anyio",
+            "beautifulsoup",
+            "boto3",
+            "botocore",
+            "celery",
+            "click",
+            "cryptography",
+            "django",
+            "fastapi",
+            "flask",
+            "grpcio",
+            "gunicorn",
+            "httpx",
+            "jinja2",
+            "langchain",
+            "langgraph",
+            "litellm",
+            "matplotlib",
+            "mypy",
+            "numpy",
+            "openai",
+            "openpyxl",
+            "orjson",
+            "pandas",
+            "paramiko",
+            "pillow",
+            "playwright",
+            "psycopg",
+            "psycopg2",
+            "pyarrow",
+            "pydantic",
+            "pyjwt",
+            "pymongo",
+            "pytest",
+            "pytorch",
+            "pyyaml",
+            "redis",
+            "requests",
+            "ruff",
+            "scikit",
+            "scipy",
+            "scrapy",
+            "selenium",
+            "sentry",
+            "sqlalchemy",
+            "starlette",
+            "streamlit",
+            "tensorflow",
+            "torch",
+            "transformers",
+            "urllib3",
+            "uvicorn",
+            "werkzeug",
+        }
+    ),
+    "npm": frozenset(
+        {
+            "angular",
+            "anthropic",
+            "autoprefixer",
+            "axios",
+            "babel",
+            "chalk",
+            "commander",
+            "cypress",
+            "dayjs",
+            "dotenv",
+            "drizzle",
+            "esbuild",
+            "eslint",
+            "express",
+            "fastify",
+            "graphql",
+            "hono",
+            "ioredis",
+            "jest",
+            "jscodeshift",
+            "lodash",
+            "mongoose",
+            "next",
+            "nextjs",
+            "nodemon",
+            "nuxt",
+            "openai",
+            "playwright",
+            "postcss",
+            "prettier",
+            "prisma",
+            "puppeteer",
+            "react",
+            "redux",
+            "rollup",
+            "rxjs",
+            "semver",
+            "sharp",
+            "socketio",
+            "svelte",
+            "tailwind",
+            "tailwindcss",
+            "tanstack",
+            "trpc",
+            "typescript",
+            "undici",
+            "vite",
+            "vitest",
+            "webpack",
+            "yargs",
+            "zod",
+        }
+    ),
+}
+
+_GITHUB_REPO_URL_RE = re.compile(
+    r"^https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?(?:/.*)?$",
+    re.I,
+)
+_SETUP_CFG_NAME_RE = re.compile(r"^\s*name\s*=\s*([A-Za-z0-9_.-]+)\s*$", re.M)
+
+
+def detect_package_conflation(ecosystem: str, name: str) -> tuple[str, ...] | None:
+    """Detect when a package name blends two or more iconic ecosystem libraries."""
+    anchors = _CONFLATION_ANCHORS.get(ecosystem.lower())
+    if not anchors:
+        return None
+    bare = name.lower()
+    if bare.startswith("@") and "/" in bare:
+        bare = bare.split("/", 1)[1]
+    tokens = [tok for tok in re.split(r"[-_./]+", bare) if tok]
+    matched: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if tok in anchors and tok not in seen:
+            seen.add(tok)
+            matched.append(tok)
+    if len(matched) >= 2:
+        return tuple(matched)
+    return None
+
+
+def _fetch_raw_text(url: str, timeout: float = 3.0) -> str | None:
+    req = urllib.request.Request(url, headers={"User-Agent": "ca9-guard"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(256 * 1024).decode("utf-8", errors="replace")
+    except (urllib.error.URLError, OSError, TimeoutError):
+        return None
+
+
+def _verify_github_source_repo(
+    ecosystem: str,
+    package_name: str,
+    source_url: str,
+) -> dict[str, Any] | None:
+    """Bidirectional DTM check: verify whether a claimed GitHub repo declares ``package_name``.
+
+    Returns mismatch details only when a root non-monorepo manifest is fetched and
+    explicitly declares a different package name (near-zero false positive rate).
+    Returns ``None`` if verified, inconclusive, monorepo, or network unavailable.
+    """
+    m = _GITHUB_REPO_URL_RE.match(source_url.strip())
+    if not m:
+        return None
+    owner, repo = m.group(1), m.group(2)
+    base = f"https://raw.githubusercontent.com/{owner}/{repo}/HEAD"
+
+    eco = ecosystem.lower()
+    if eco == "npm":
+        raw = _fetch_raw_text(f"{base}/package.json")
+        if not raw:
+            return None
+        try:
+            manifest = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(manifest, dict):
+            return None
+        # Skip monorepos / private workspace roots to avoid false positives.
+        if manifest.get("workspaces") or manifest.get("private") is True:
+            return None
+        declared = manifest.get("name")
+        if not isinstance(declared, str) or not declared.strip():
+            return None
+        declared_clean = declared.strip().lower()
+        requested_clean = package_name.strip().lower()
+        if declared_clean == requested_clean:
+            return None
+        return {
+            "source_url": source_url,
+            "manifest": "package.json",
+            "declared_name": declared.strip(),
+            "requested_name": package_name,
+        }
+
+    if eco == "pypi":
+        raw_toml = _fetch_raw_text(f"{base}/pyproject.toml")
+        declared_name: str | None = None
+        manifest_name = ""
+        if raw_toml:
+            try:
+                parsed = tomllib.loads(raw_toml)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, dict):
+                # Skip uv/poetry workspace roots
+                uv_tool = (parsed.get("tool") or {}).get("uv") or {}
+                if isinstance(uv_tool, dict) and uv_tool.get("workspace"):
+                    return None
+                project = parsed.get("project")
+                if isinstance(project, dict) and isinstance(project.get("name"), str):
+                    declared_name = project["name"].strip()
+                    manifest_name = "pyproject.toml"
+                else:
+                    poetry = (parsed.get("tool") or {}).get("poetry") or {}
+                    if isinstance(poetry, dict) and isinstance(poetry.get("name"), str):
+                        declared_name = poetry["name"].strip()
+                        manifest_name = "pyproject.toml"
+        if not declared_name:
+            raw_cfg = _fetch_raw_text(f"{base}/setup.cfg")
+            if raw_cfg:
+                cfg_match = _SETUP_CFG_NAME_RE.search(raw_cfg)
+                if cfg_match:
+                    declared_name = cfg_match.group(1).strip()
+                    manifest_name = "setup.cfg"
+        if not declared_name:
+            return None
+        if canonicalize_name(declared_name) == canonicalize_name(package_name):
+            return None
+        return {
+            "source_url": source_url,
+            "manifest": manifest_name,
+            "declared_name": declared_name,
+            "requested_name": package_name,
+        }
+
+    return None
 
 
 @dataclass(frozen=True)
@@ -559,18 +817,40 @@ def _evaluate_intents(
                 )
             history = checked_history[hist_key]
             status = history.get("status")
+            other_eco = "npm" if intent.ecosystem == "pypi" else "pypi"
+            other_history: dict[str, Any] | None = None
+            if status in {"missing", "new", "thin_history"} and not intent.name.startswith("@"):
+                other_key = (other_eco, intent.name.lower())
+                if other_key not in checked_history:
+                    checked_history[other_key] = api.package_history(
+                        other_eco, intent.name, cache_dir=cache_dir
+                    )
+                other_history = checked_history[other_key]
+            cross_registry_established = (
+                other_history is not None and other_history.get("status") == "established"
+            )
+
             if status == "missing":
+                reason = (
+                    f"Package '{intent.name}' does not exist on {intent.ecosystem}; "
+                    "installing non-existent names is a slopsquatting vector."
+                )
+                evidence_payload = dict(history)
+                if cross_registry_established:
+                    reason = (
+                        f"Package '{intent.name}' does not exist on {intent.ecosystem}, "
+                        f"but IS an established {other_eco} package (cross-registry "
+                        "hallucination / slopsquatting vector)."
+                    )
+                    evidence_payload["cross_registry_established"] = other_eco
                 findings.append(
                     GuardFinding(
                         action="block",
                         code="hallucinated_or_missing_package",
                         target=target,
-                        reason=(
-                            f"Package '{intent.name}' does not exist on {intent.ecosystem}; "
-                            "installing non-existent names is a slopsquatting vector."
-                        ),
+                        reason=reason,
                         remediation="Double-check the exact package name on the registry.",
-                        evidence=history,
+                        evidence=evidence_payload,
                     )
                 )
                 continue
@@ -605,6 +885,74 @@ def _evaluate_intents(
                         evidence=history,
                     )
                 )
+
+            if status in {"new", "thin_history"}:
+                if cross_registry_established:
+                    findings.append(
+                        GuardFinding(
+                            action="block",
+                            code="cross_registry_slopsquat",
+                            target=target,
+                            reason=(
+                                f"'{intent.name}' is {status.replace('_', ' ')} on "
+                                f"{intent.ecosystem} while an established {other_eco} package "
+                                "shares the exact same name (cross-registry slopsquatting)."
+                            ),
+                            remediation=(
+                                f"Verify you did not confuse the {other_eco} package "
+                                f"'{intent.name}' with an untrusted {intent.ecosystem} squatter."
+                            ),
+                            evidence={
+                                "ecosystem_status": status,
+                                "other_ecosystem": other_eco,
+                                "other_status": "established",
+                            },
+                        )
+                    )
+
+                conflated = detect_package_conflation(intent.ecosystem, intent.name)
+                if conflated is not None:
+                    findings.append(
+                        GuardFinding(
+                            action="block",
+                            code="package_name_conflation",
+                            target=target,
+                            reason=(
+                                f"Unestablished package '{intent.name}' conflates multiple "
+                                f"popular {intent.ecosystem} libraries ({', '.join(conflated)}), "
+                                "a high-frequency LLM slopsquatting pattern."
+                            ),
+                            remediation=(
+                                "Install the official individual packages or verify the publisher."
+                            ),
+                            evidence={
+                                "ecosystem_status": status,
+                                "conflated_libraries": list(conflated),
+                            },
+                        )
+                    )
+
+                source_url = history.get("source_url")
+                if isinstance(source_url, str) and source_url:
+                    mismatch = _verify_github_source_repo(intent.ecosystem, intent.name, source_url)
+                    if mismatch is not None:
+                        findings.append(
+                            GuardFinding(
+                                action="block",
+                                code="spoofed_source_repository",
+                                target=target,
+                                reason=(
+                                    f"Claimed source repository ({source_url}) declares "
+                                    f"'{mismatch['declared_name']}' in {mismatch['manifest']}, "
+                                    f"not '{intent.name}' (spoofed package metadata)."
+                                ),
+                                remediation=(
+                                    "Do not install packages whose claimed source repository "
+                                    "belongs to a different project."
+                                ),
+                                evidence=mismatch,
+                            )
+                        )
 
             # For unpinned installs, check whether the latest release was published inside cooldown
             if not intent.version and min_age_hours > 0:
