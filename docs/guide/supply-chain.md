@@ -153,10 +153,12 @@ Current blocking rules include:
   packages (annotating cross-registry confusion when the name is established on the opposite
   registry), blocks cross-registry slopsquats (`new`/`thin_history` packages matching an
   established package on npm $\leftrightarrow$ PyPI), blocks unestablished two-library name
-  conflations (e.g. `requests-httpx`) while keeping established integrations quiet, and
-  performs bidirectional GitHub source-repo verification on `new`/`thin_history` packages
+  conflations (e.g. `requests-httpx`) while keeping established integrations quiet, performs
+  bidirectional GitHub source-repo verification on `new`/`thin_history` packages
   (blocking spoofed repository URLs whose root non-monorepo manifest declares a different
-  package name).
+  package name), and checks the compact ETag-cached real-time Sentinel delta feed
+  (`alerts-recent.json`, 5-minute TTL, 1.5s fail-open timeout, skipped under `--offline`)
+  published every 10 minutes from npm `_changes` + PyPI RSS firehose monitoring.
 
 Suspicious process execution outside setup/import startup paths is marked for
 investigation, as are install hooks that run a bundled downloader or runtime installer,

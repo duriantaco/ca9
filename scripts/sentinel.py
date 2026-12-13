@@ -109,6 +109,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import xml.etree.ElementTree as ET
 import zlib
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -131,8 +132,14 @@ ALLOW_SCHEMA = "ca9.sentinel.allow.v1"
 WATCHLIST_SCHEMA = "ca9.sentinel.watchlist.v1"
 USER_AGENT = f"ca9-sentinel/{__version__} (+https://github.com/duriantaco/ca9)"
 NPM_REGISTRY = "https://registry.npmjs.org"
+NPM_CHANGES_URL = "https://replicate.npmjs.com/registry/_changes"
 PYPI_JSON = "https://pypi.org/pypi/{name}/json"
 PYPI_SIMPLE = "https://pypi.org/simple/"
+PYPI_RSS_UPDATES_URL = "https://pypi.org/rss/updates.xml"
+PYPI_RSS_PACKAGES_URL = "https://pypi.org/rss/packages.xml"
+ALERTS_SCHEMA = "ca9.alerts.v1"
+MAX_RSS_BYTES = 2 * 1024 * 1024
+MAX_ALERTS_BYTES = 256 * 1024
 SENTINEL_DIR = Path(__file__).resolve().parents[1] / "sentinel"
 MAX_METADATA_BYTES = 64 * 1024 * 1024
 BLOCK_VERDICT_KINDS = frozenset(
@@ -141,6 +148,7 @@ BLOCK_VERDICT_KINDS = frozenset(
         "new_sitecustomize",
         "new_install_hook",
         "new_decode_exec",
+        "new_exfiltration_host",
         "new_git_or_url_dependency",
         "ships_agent_or_editor_hook",
         "shadows_system_command",
@@ -1356,8 +1364,448 @@ def _run_command(
             name: len(dataset.get("packages") or []) for name, dataset in sorted(datasets.items())
         }
         args.manifest.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n")
+    if args.alerts_out is not None:
+        write_recent_alerts(
+            datasets,
+            args.alerts_out,
+            now=now,
+            max_age_hours=args.alerts_hours,
+        )
     for line in _summary_lines(summary):
         print(line)
+    return 0
+
+
+def fetch_npm_changes(
+    fetch_fn: Callable[[str], tuple[Mapping[str, str], bytes]],
+    *,
+    since_seq: str | int | None = None,
+    limit: int = 1000,
+) -> tuple[str | None, list[str]]:
+    """Read recent npm package IDs from ``replicate.npmjs.com/registry/_changes``.
+
+    Uses only the post-May-2025 supported parameters (``since``, ``limit``).
+    When ``since_seq`` is omitted, uses ``descending=true&limit=...`` to seed the cursor.
+    """
+    if since_seq is None:
+        url = f"{NPM_CHANGES_URL}?descending=true&limit={max(1, min(limit, 1000))}"
+    else:
+        url = f"{NPM_CHANGES_URL}?since={quote(str(since_seq), safe='')}&limit={max(1, min(limit, 1000))}"
+    _headers, body = fetch_fn(url)
+    doc = json.loads(body.decode("utf-8", errors="replace"))
+    if not isinstance(doc, dict):
+        return (str(since_seq) if since_seq is not None else None), []
+    results = doc.get("results") or []
+    names: list[str] = []
+    seen: set[str] = set()
+    for row in results:
+        if not isinstance(row, dict):
+            continue
+        pkg_id = row.get("id")
+        if not isinstance(pkg_id, str) or not pkg_id or pkg_id.startswith("_design/"):
+            continue
+        norm = normalize_name("npm", pkg_id)
+        if norm and norm not in seen:
+            seen.add(norm)
+            names.append(norm)
+    last_seq = doc.get("last_seq")
+    next_seq = str(last_seq) if last_seq is not None else (str(since_seq) if since_seq else None)
+    return next_seq, names
+
+
+def _parse_rss_items(xml_bytes: bytes, *, is_new: bool) -> list[tuple[str, str | None, bool]]:
+    """Safely parse PyPI RSS feeds (rejecting DTD/entity declarations)."""
+    if len(xml_bytes) > MAX_RSS_BYTES:
+        return []
+    text = xml_bytes.decode("utf-8", errors="replace")
+    if "<!DOCTYPE" in text or "<!ENTITY" in text:
+        return []
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return []
+    items: list[tuple[str, str | None, bool]] = []
+    for item in root.findall(".//item"):
+        title_el = item.find("title")
+        if title_el is None or not title_el.text:
+            continue
+        title = title_el.text.strip()
+        if is_new:
+            # packages.xml title format: "<name> added to PyPI"
+            name = title.split(" ", 1)[0].strip()
+            version = None
+        else:
+            # updates.xml title format: "<name> <version>"
+            parts = title.split()
+            if len(parts) < 2:
+                continue
+            name, version = parts[0].strip(), parts[1].strip()
+        norm = normalize_name("pypi", name)
+        if norm:
+            items.append((norm, version, is_new))
+    return items
+
+
+def fetch_pypi_rss_recent(
+    fetch_fn: Callable[[str], tuple[Mapping[str, str], bytes]],
+) -> list[tuple[str, str | None, bool]]:
+    """Fetch recent PyPI releases and newly created packages from official RSS feeds."""
+    found: list[tuple[str, str | None, bool]] = []
+    for url, is_new in ((PYPI_RSS_UPDATES_URL, False), (PYPI_RSS_PACKAGES_URL, True)):
+        try:
+            _headers, body = fetch_fn(url)
+        except Exception:
+            continue
+        found.extend(_parse_rss_items(body, is_new=is_new))
+    return found
+
+
+def triage_firehose_candidates(
+    ecosystem: str,
+    observed: Iterable[tuple[str, str | None, bool]],
+    watchlists: Mapping[str, Sequence[str]],
+) -> list[tuple[str, str | None, str]]:
+    """Route live firehose events into Track A (watched takeovers) & Track B (slopsquat suspects).
+
+    Returns ``[(name, version | None, track)]`` where ``track`` is ``"watched"`` or
+    a slopsquat trigger (``"cross_registry"``, ``"brand_impersonation"``, ``"conflation"``).
+    """
+    from ca9.agent_config import impersonation
+    from ca9.guard.evaluator import detect_package_conflation
+
+    own_watch = set(watchlists.get(ecosystem, ()))
+    other_eco = "pypi" if ecosystem == "npm" else "npm"
+    other_watch = set(watchlists.get(other_eco, ()))
+
+    selected: list[tuple[str, str | None, str]] = []
+    seen: set[tuple[str, str | None]] = set()
+    for raw_name, version, is_new in observed:
+        name = normalize_name(ecosystem, raw_name)
+        if not name:
+            continue
+        key = (name, version)
+        if key in seen:
+            continue
+        if name in own_watch:
+            seen.add(key)
+            selected.append((name, version, "watched"))
+            continue
+        if not is_new and ecosystem == "pypi":
+            # For PyPI updates.xml, still catch cross-registry / brand / conflation if version is first-like
+            pass
+        if not name.startswith("@") and name in other_watch:
+            seen.add(key)
+            selected.append((name, version, "cross_registry"))
+            continue
+        if impersonation.check(ecosystem, name) is not None:
+            seen.add(key)
+            selected.append((name, version, "brand_impersonation"))
+            continue
+        if detect_package_conflation(ecosystem, name) is not None:
+            seen.add(key)
+            selected.append((name, version, "conflation"))
+            continue
+    return selected
+
+
+def build_recent_alerts(
+    datasets: Mapping[str, Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+    max_age_hours: float = 48.0,
+    previous_alerts: Mapping[str, Any] | None = None,
+    firehose_state: Mapping[str, Any] | None = None,
+    sandbox_results: Iterable[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Build a compact ``ca9.alerts.v1`` delta feed for fast ETag polling by ``ca9 guard``."""
+    moment = now or datetime.now(timezone.utc)
+    cutoff = moment - timedelta(hours=max_age_hours)
+    merged: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    # Seed from previous alerts-recent.json if still inside the retention window
+    if isinstance(previous_alerts, Mapping):
+        for item in previous_alerts.get("alerts") or ():
+            if not isinstance(item, Mapping):
+                continue
+            eco = str(item.get("ecosystem") or "").lower()
+            name = normalize_name(eco, str(item.get("name") or "")) if eco in ECOSYSTEMS else ""
+            ver = str(item.get("version") or "")
+            reviewed = _parse_time(item.get("reviewed_at"))
+            if eco in ECOSYSTEMS and name and ver and reviewed is not None and reviewed >= cutoff:
+                merged[(eco, name, ver)] = dict(item)
+
+    # Merge current sentinel suspicious datasets
+    for eco in ECOSYSTEMS:
+        ds = datasets.get(f"{eco}-suspicious")
+        if not isinstance(ds, Mapping):
+            continue
+        for item in ds.get("packages") or ():
+            if not isinstance(item, Mapping):
+                continue
+            name = normalize_name(eco, str(item.get("name") or ""))
+            ver = str(item.get("version") or "")
+            reviewed = _parse_time(item.get("reviewed_at"))
+            if not name or not ver or reviewed is None or reviewed < cutoff:
+                continue
+            merged[(eco, name, ver)] = {
+                "ecosystem": eco,
+                "name": name,
+                "version": ver,
+                "previous": item.get("previous"),
+                "verdict": str(item.get("verdict") or "warn"),
+                "kinds": list(item.get("kinds") or ()),
+                "evidence": list(item.get("evidence") or ())[:MAX_EVIDENCE],
+                "reviewed_at": str(item.get("reviewed_at")),
+                "published_at": item.get("published_at"),
+                "sandbox_confirmed": bool(item.get("sandbox_confirmed", False)),
+            }
+
+    # Overlay confirmed dynamic sandbox receipts (promotes ambiguous warns -> confirmed block)
+    for sb in sandbox_results:
+        if not isinstance(sb, Mapping) or not sb.get("confirmed_malicious"):
+            continue
+        eco = str(sb.get("ecosystem") or "").lower()
+        name = normalize_name(eco, str(sb.get("name") or "")) if eco in ECOSYSTEMS else ""
+        ver = str(sb.get("version") or "")
+        if not name or not ver:
+            continue
+        key = (eco, name, ver)
+        existing = merged.get(key) or {
+            "ecosystem": eco,
+            "name": name,
+            "version": ver,
+            "previous": sb.get("previous"),
+            "kinds": [],
+            "evidence": [],
+            "reviewed_at": _iso(moment),
+            "published_at": sb.get("published_at"),
+        }
+        kinds = sorted({*existing.get("kinds", ()), *(sb.get("signals") or ())})
+        evidence = list(existing.get("evidence") or ())
+        for note in sb.get("evidence") or ():
+            if isinstance(note, str) and note not in evidence:
+                evidence.append(note[:MAX_EVIDENCE_CHARS])
+        merged[key] = {
+            **existing,
+            "verdict": "block",
+            "kinds": kinds,
+            "evidence": evidence[:MAX_EVIDENCE],
+            "reviewed_at": _iso(moment),
+            "sandbox_confirmed": True,
+        }
+
+    ordered = sorted(
+        merged.values(),
+        key=lambda row: (row.get("verdict") != "block", str(row.get("reviewed_at") or "")),
+        reverse=False,
+    )
+    # Sort newest blocks first, then newest warns
+    ordered.sort(
+        key=lambda row: (0 if row.get("verdict") == "block" else 1, ""),
+    )
+    blocks = sorted(
+        [r for r in ordered if r.get("verdict") == "block"],
+        key=lambda r: str(r.get("reviewed_at") or ""),
+        reverse=True,
+    )
+    warns = sorted(
+        [r for r in ordered if r.get("verdict") != "block"],
+        key=lambda r: str(r.get("reviewed_at") or ""),
+        reverse=True,
+    )
+    alerts = blocks + warns
+    payload: dict[str, Any] = {
+        "schema": ALERTS_SCHEMA,
+        "generated_at": _iso(moment),
+        "max_age_hours": max_age_hours,
+        "firehose": dict(firehose_state or {}),
+        "alerts": alerts,
+    }
+    while (
+        len(json.dumps(payload, separators=(",", ":")).encode("utf-8")) > MAX_ALERTS_BYTES
+        and alerts
+    ):
+        alerts.pop()
+        payload["alerts"] = alerts
+    return payload
+
+
+def write_recent_alerts(
+    datasets: Mapping[str, Mapping[str, Any]],
+    out_path: Path,
+    *,
+    now: datetime | None = None,
+    max_age_hours: float = 48.0,
+    previous_alerts: Mapping[str, Any] | None = None,
+    firehose_state: Mapping[str, Any] | None = None,
+    sandbox_results: Iterable[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    payload = build_recent_alerts(
+        datasets,
+        now=now,
+        max_age_hours=max_age_hours,
+        previous_alerts=previous_alerts,
+        firehose_state=firehose_state,
+        sandbox_results=sandbox_results,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n")
+    return payload
+
+
+def _firehose_command(
+    args: argparse.Namespace,
+    *,
+    registry: Registry | None,
+    review: Review | None,
+    now: datetime | None,
+) -> int:
+    """Fast-loop firehose review: discover recent npm & PyPI publishes in seconds."""
+    from ca9 import api as ca9_api
+
+    moment = now or datetime.now(timezone.utc)
+    allowlist = load_allowlist(args.allowlist)
+    watchlists = {
+        eco: load_watchlist(args.watchlist_dir / f"watch-{eco}.json", top=args.top)
+        for eco in ECOSYSTEMS
+    }
+    prev_alerts: dict[str, Any] = {}
+    if args.previous_alerts and args.previous_alerts.is_file():
+        try:
+            loaded = json.loads(args.previous_alerts.read_text())
+            if isinstance(loaded, dict):
+                prev_alerts = loaded
+        except (OSError, ValueError):
+            prev_alerts = {}
+
+    prev_fh = prev_alerts.get("firehose") if isinstance(prev_alerts.get("firehose"), dict) else {}
+    http_reg = registry if isinstance(registry, HttpRegistry) else HttpRegistry(timeout=20)
+    review_fn = review or (
+        lambda spec, opts: ca9_api.review_upgrades([spec], options=opts)["results"][0]
+    )
+
+    # 1. Discover recent packages from npm _changes + PyPI RSS
+    npm_seq: str | None = prev_fh.get("npm_last_seq")
+    try:
+        next_npm_seq, npm_names = fetch_npm_changes(
+            http_reg.fetch, since_seq=npm_seq, limit=args.npm_limit
+        )
+    except Exception:
+        next_npm_seq, npm_names = npm_seq, []
+    npm_observed = [(n, None, False) for n in npm_names]
+    pypi_observed = fetch_pypi_rss_recent(http_reg.fetch)
+
+    triaged = {
+        "npm": triage_firehose_candidates("npm", npm_observed, watchlists),
+        "pypi": triage_firehose_candidates("pypi", pypi_observed, watchlists),
+    }
+
+    datasets: dict[str, dict[str, Any]] = {
+        "npm-suspicious": {"packages": []},
+        "pypi-suspicious": {"packages": []},
+    }
+    sandbox_queue: list[dict[str, Any]] = []
+    reviewed_count = 0
+    reg_client = registry or http_reg
+
+    for eco in ECOSYSTEMS:
+        for name, hinted_ver, track in triaged[eco]:
+            if reviewed_count >= args.max_reviews:
+                break
+            try:
+                releases = reg_client.releases(eco, name)
+            except Exception:
+                continue
+            stable = [
+                r
+                for r in releases
+                if r.available and not r.yanked and not is_prerelease(eco, r.version)
+            ]
+            if not stable:
+                continue
+            stable.sort(key=lambda r: (r.published, version_key(eco, r.version)))
+            latest = stable[-1]
+            if hinted_ver and any(r.version == hinted_ver for r in stable):
+                latest = next(r for r in stable if r.version == hinted_ver)
+            prev_ver = stable[-2].version if len(stable) >= 2 and track == "watched" else None
+            spec = {"ecosystem": eco, "name": name, "old": prev_ver, "new": latest.version}
+            opts = {"max_artifact_mb": args.max_artifact_mb, "timeout_seconds": args.review_seconds}
+            try:
+                res = review_fn(spec, opts)
+            except Exception:
+                continue
+            reviewed_count += 1
+            if res.get("status") != "reviewed":
+                continue
+            outcome = classify(res)
+            if outcome is None:
+                continue
+            verdict, kinds, evidence = outcome
+            if allowlist.allows(eco, name, latest.version, kinds):
+                continue
+            entry = {
+                "name": name,
+                "version": latest.version,
+                "previous": prev_ver,
+                "kinds": kinds,
+                "verdict": verdict,
+                "evidence": evidence,
+                "reviewed_at": _iso(moment),
+                "published_at": _iso(latest.published),
+                "track": track,
+            }
+            datasets[f"{eco}-suspicious"]["packages"].append(entry)
+            if verdict == "warn" or set(kinds) & {
+                "obfuscation_growth",
+                "new_install_hook",
+                "new_native_binary",
+                "uninspectable_import_time_code",
+            }:
+                sandbox_queue.append(
+                    {
+                        "ecosystem": eco,
+                        "name": name,
+                        "version": latest.version,
+                        "previous": prev_ver,
+                        "kinds": kinds,
+                    }
+                )
+
+    sandbox_results: list[dict[str, Any]] = []
+    if args.sandbox_results and args.sandbox_results.is_file():
+        try:
+            loaded_sb = json.loads(args.sandbox_results.read_text())
+            if isinstance(loaded_sb, list):
+                sandbox_results = loaded_sb
+            elif isinstance(loaded_sb, dict) and isinstance(loaded_sb.get("results"), list):
+                sandbox_results = loaded_sb["results"]
+        except (OSError, ValueError):
+            sandbox_results = []
+
+    payload = write_recent_alerts(
+        datasets,
+        args.alerts_out,
+        now=moment,
+        max_age_hours=args.alerts_hours,
+        previous_alerts=prev_alerts,
+        firehose_state={
+            "npm_last_seq": next_npm_seq,
+            "npm_observed": len(npm_observed),
+            "pypi_observed": len(pypi_observed),
+            "triaged_npm": len(triaged["npm"]),
+            "triaged_pypi": len(triaged["pypi"]),
+            "reviewed": reviewed_count,
+        },
+        sandbox_results=sandbox_results,
+    )
+    if args.sandbox_queue_out is not None:
+        args.sandbox_queue_out.parent.mkdir(parents=True, exist_ok=True)
+        args.sandbox_queue_out.write_text(json.dumps(sandbox_queue[:20], indent=2) + "\n")
+    print(
+        f"sentinel firehose: npm_observed={len(npm_observed)} pypi_observed={len(pypi_observed)} "
+        f"triaged={len(triaged['npm']) + len(triaged['pypi'])} reviewed={reviewed_count} "
+        f"alerts={len(payload['alerts'])} sandbox_queue={len(sandbox_queue)}"
+    )
     return 0
 
 
@@ -1474,6 +1922,29 @@ def main(
     run.add_argument("--review-workers", type=int, default=SentinelConfig.review_workers)
     run.add_argument("--max-attempts", type=int, default=SentinelConfig.max_attempts)
     run.add_argument("--include-prereleases", action="store_true")
+    run.add_argument(
+        "--alerts-out",
+        type=Path,
+        default=None,
+        help="Optional path to write a compact ca9.alerts.v1 delta feed.",
+    )
+    run.add_argument("--alerts-hours", type=float, default=48.0)
+    fh = commands.add_parser(
+        "firehose",
+        help="Fast-loop whole-registry firehose check (npm _changes + PyPI RSS) writing alerts-recent.json.",
+    )
+    fh.add_argument("--alerts-out", type=Path, required=True)
+    fh.add_argument("--previous-alerts", type=Path, default=None)
+    fh.add_argument("--sandbox-queue-out", type=Path, default=None)
+    fh.add_argument("--sandbox-results", type=Path, default=None)
+    fh.add_argument("--watchlist-dir", type=Path, default=SENTINEL_DIR)
+    fh.add_argument("--allowlist", type=Path, default=SENTINEL_DIR / "allow.json")
+    fh.add_argument("--top", type=int, default=SentinelConfig.top)
+    fh.add_argument("--npm-limit", type=int, default=1000)
+    fh.add_argument("--max-reviews", type=int, default=40)
+    fh.add_argument("--review-seconds", type=float, default=60)
+    fh.add_argument("--max-artifact-mb", type=int, default=SentinelConfig.max_artifact_mb)
+    fh.add_argument("--alerts-hours", type=float, default=48.0)
     watch = commands.add_parser("watchlist", help="Rebuild a checked-in watch list.")
     watch.add_argument("--ecosystem", choices=ECOSYSTEMS, required=True)
     watch.add_argument("--top", type=int, default=10000)
@@ -1482,6 +1953,8 @@ def main(
     args = parser.parse_args(argv)
     if args.command == "watchlist":
         return _watchlist_command(args)
+    if args.command == "firehose":
+        return _firehose_command(args, registry=registry, review=review, now=now)
     return _run_command(args, registry=registry, review=review, now=now)
 
 
