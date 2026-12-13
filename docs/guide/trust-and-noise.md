@@ -67,7 +67,7 @@ Why ca9 did not suppress inconclusive findings:
 
 Why this matters:
 
-- `UNREACHABLE (static)` is only emitted when ca9 can establish absence (unaffected version or unimported package backed by installed metadata or curated import mappings, with no indirect-use signals).
+- `UNREACHABLE (static)` is only emitted when ca9 can establish absence (unaffected version or unimported package backed by installed/repo-`.venv` metadata, wheel `top_level.txt`/`RECORD` metadata, or curated import mappings, with no indirect-use signals).
 - `INCONCLUSIVE` is never hidden behind a synthetic "low risk" score — ca9 tells you *exactly* which evidence gap stopped it from suppressing the alert (for example, missing `--coverage` or running outside the project venv).
 
 See [Proof Standards](proof-standards.md) for the exact difference between `strict` (CI default) and `balanced` (local exploration).
@@ -102,7 +102,7 @@ When passed via `--policy ca9.toml` (or Action input `policy: ca9.toml`), `ca9 r
 
 Publishing blind spots openly is part of the security contract:
 
-- **Pure business-logic abuse inside already-networked packages:** For example, `postmark-mcp` 1.0.16 silently added a BCC recipient to an existing email-sending library; it is tracked as an explicit expected-miss control in `scripts/upgrade_review_eval.py`.
+- **Pure business-logic abuse inside already-networked packages (without new external endpoints/recipients):** While newly hardcoded external `bcc` recipients (like `phan@giftshop.club` in `postmark-mcp` 1.0.16) now trigger `new_exfiltration_host`, arbitrary logic tampering that reuses existing legitimate endpoints or RFC 2606 placeholders remains outside static behavioral proof.
 - **Dynamic execution of obfuscated code or native binaries:** Because ca9 never executes package code, new native binaries are surfaced as `new_native_binary` warnings and uninspectable files leave comparisons explicitly incomplete rather than pretending to prove safety.
 - **Test non-execution as proof of unreachability:** Under `strict` mode (and in OpenVEX exports), unobserved test execution stays `INCONCLUSIVE` / `under_investigation`.
 - **Reviewed false positives:** Public Sentinel false positives are tracked openly in `sentinel/allow.json`; see [Incident Replay Coverage](../proof/incident-coverage.md) and [Benchmarks](../benchmarks.md) for reproducible harnesses and known gaps.

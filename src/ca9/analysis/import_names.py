@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 import importlib.metadata
+import json
+import os
+import posixpath
+import time
+import zipfile
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from packaging.utils import canonicalize_name
 
@@ -333,7 +340,7 @@ def curated_import_names(package_name: str) -> tuple[str, ...]:
 class ImportNameResolution:
     package: str
     names: tuple[str, ...]
-    source: str  # metadata, curated, or guessed
+    source: str  # metadata, curated, wheel_metadata, or guessed
     installed: bool = False
 
     @property
@@ -342,7 +349,7 @@ class ImportNameResolution:
 
     @property
     def authoritative(self) -> bool:
-        return self.source in ("metadata", "curated")
+        return self.source in ("metadata", "curated", "wheel_metadata")
 
 
 def _module_name_from_file(filename: str) -> str | None:
@@ -357,16 +364,24 @@ def _module_name_from_file(filename: str) -> str | None:
     return None
 
 
-def _record_module_names(dist: importlib.metadata.Distribution) -> set[str] | None:
-    try:
-        files = dist.files
-    except Exception:
-        return None
-    if not files:
-        return None
+def module_names_from_entries(
+    member_paths: Iterable[str | tuple[str, ...]],
+    top_level_text: str | None = None,
+) -> tuple[str, ...]:
+    """Derive authoritative import names from wheel/RECORD member paths and optional top_level.txt."""
+    parts_set: set[tuple[str, ...]] = set()
+    for entry in member_paths:
+        if isinstance(entry, tuple):
+            parts = entry
+        else:
+            cleaned = posixpath.normpath(entry.replace("\\", "/")).lstrip("/")
+            if not cleaned or cleaned == ".":
+                continue
+            parts = tuple(p for p in cleaned.split("/") if p)
+        if parts:
+            parts_set.add(parts)
 
-    parts_set = {tuple(f.parts) for f in files}
-    names: set[str] = set()
+    record_names: set[str] = set()
     for parts in parts_set:
         if not parts or parts[0] in ("..", "__pycache__"):
             continue
@@ -375,13 +390,13 @@ def _record_module_names(dist: importlib.metadata.Distribution) -> set[str] | No
         if len(parts) == 1:
             module = _module_name_from_file(parts[0])
             if module:
-                names.add(module)
+                record_names.add(module)
             continue
         top = parts[0]
         if not top.isidentifier():
             continue
         if (top, "__init__.py") in parts_set:
-            names.add(top)
+            record_names.add(top)
             continue
         # PEP 420 namespace: the distribution is identified by its subpackage.
         # Data directories without Python files are not importable names.
@@ -392,25 +407,16 @@ def _record_module_names(dist: importlib.metadata.Distribution) -> set[str] | No
         else:
             sub = None
         if sub:
-            names.add(f"{top}.{sub}")
-    return names
-
-
-def _distribution_module_names(dist: importlib.metadata.Distribution) -> tuple[str, ...]:
-    record_names = _record_module_names(dist)
-    try:
-        top_level = dist.read_text("top_level.txt")
-    except Exception:
-        top_level = None
+            record_names.add(f"{top}.{sub}")
 
     names: set[str] = set()
-    if top_level:
-        for line in top_level.splitlines():
+    if top_level_text:
+        for line in top_level_text.splitlines():
             name = line.strip().replace("/", ".")
             if not name or not all(part.isidentifier() for part in name.split(".")):
                 continue
-            refined = {n for n in record_names or () if n.startswith(name + ".")}
-            if refined and name not in (record_names or ()):
+            refined = {n for n in record_names if n.startswith(name + ".")}
+            if refined and name not in record_names:
                 names.update(refined)
             else:
                 names.add(name)
@@ -422,6 +428,146 @@ def _distribution_module_names(dist: importlib.metadata.Distribution) -> tuple[s
     return tuple(sorted(public or names))
 
 
+def module_names_from_wheel(wheel_path: Path) -> tuple[str, ...]:
+    """Read authoritative import names directly from a local ``.whl`` archive without unpacking."""
+    try:
+        with zipfile.ZipFile(wheel_path, "r") as zf:
+            members = zf.namelist()
+            top_level_text: str | None = None
+            for member in members:
+                if member.endswith(".dist-info/top_level.txt"):
+                    try:
+                        top_level_text = zf.read(member).decode("utf-8", errors="replace")
+                    except (KeyError, OSError, zipfile.BadZipFile):
+                        top_level_text = None
+                    break
+            return module_names_from_entries(members, top_level_text)
+    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile):
+        return ()
+
+
+_WHEEL_IMPORT_CACHE_DIR = (
+    Path(os.environ.get("CA9_CACHE_DIR", Path.home() / ".cache" / "ca9")) / "import_names"
+)
+_WHEEL_IMPORT_CACHE_TTL = 30 * 24 * 60 * 60
+
+
+def _read_wheel_import_cache(package_key: str) -> tuple[str, ...] | None:
+    path = _WHEEL_IMPORT_CACHE_DIR / f"{package_key}.json"
+    if not path.exists():
+        return None
+    try:
+        if time.time() - path.stat().st_mtime > _WHEEL_IMPORT_CACHE_TTL:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list) and all(isinstance(x, str) for x in data):
+            return tuple(data)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def _write_wheel_import_cache(package_key: str, names: tuple[str, ...]) -> None:
+    if not names:
+        return
+    try:
+        _WHEEL_IMPORT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        (_WHEEL_IMPORT_CACHE_DIR / f"{package_key}.json").write_text(
+            json.dumps(list(names)), encoding="utf-8"
+        )
+    except OSError:
+        pass
+
+
+def module_names_from_remote_wheel(
+    url: str,
+    size: int,
+    *,
+    package_name: str | None = None,
+    budget_bytes: int = 512 * 1024,
+) -> tuple[str, ...]:
+    """Read authoritative import names from a remote wheel via HTTP byte-range ZIP tail read."""
+    from ca9.artifacts import fetch, partial
+
+    key = canonicalize_name(package_name) if package_name else None
+    if key:
+        cached = _read_wheel_import_cache(key)
+        if cached:
+            return cached
+
+    config = fetch.ArtifactScanConfig()
+    budget = partial.ByteBudget(budget_bytes)
+    try:
+        ranges = partial._Ranges(url, size, config, budget)
+        ranges.ensure([(max(size - partial._TAIL, 0), size)])
+        with zipfile.ZipFile(ranges) as zf:
+            members = [info.filename for info in zf.infolist()]
+            top_level_text: str | None = None
+            for info in zf.infolist():
+                if (
+                    info.filename.endswith(".dist-info/top_level.txt")
+                    and info.file_size <= 64 * 1024
+                ):
+                    start = info.header_offset
+                    end = min(start + info.compress_size + 512, size)
+                    ranges.ensure([(start, end)])
+                    top_level_text = zf.read(info).decode("utf-8", errors="replace")
+                    break
+        names = module_names_from_entries(members, top_level_text)
+    except Exception:
+        return ()
+
+    if key and names:
+        _write_wheel_import_cache(key, names)
+    return names
+
+
+def discover_repo_venv_site_packages(repo_path: Path) -> list[str]:
+    """Locate ``site-packages`` directories inside a repository's local virtualenv without executing code."""
+    site_dirs: list[str] = []
+    for venv_name in (".venv", "venv"):
+        venv_root = repo_path / venv_name
+        if not venv_root.is_dir():
+            continue
+        # Unix layout: <venv>/lib/pythonX.Y/site-packages
+        lib_dir = venv_root / "lib"
+        if lib_dir.is_dir():
+            for child in sorted(lib_dir.iterdir()):
+                sp = child / "site-packages"
+                if sp.is_dir():
+                    site_dirs.append(str(sp))
+        # Windows layout: <venv>/Lib/site-packages
+        win_sp = venv_root / "Lib" / "site-packages"
+        if win_sp.is_dir():
+            site_dirs.append(str(win_sp))
+    return site_dirs
+
+
+def _record_module_names(dist: importlib.metadata.Distribution) -> set[str] | None:
+    try:
+        files = dist.files
+    except Exception:
+        return None
+    if not files:
+        return None
+    parts_set = [tuple(f.parts) for f in files]
+    return set(module_names_from_entries(parts_set))
+
+
+def _distribution_module_names(dist: importlib.metadata.Distribution) -> tuple[str, ...]:
+    try:
+        files = dist.files
+    except Exception:
+        files = None
+    try:
+        top_level = dist.read_text("top_level.txt")
+    except Exception:
+        top_level = None
+
+    member_parts = [tuple(f.parts) for f in files] if files else ()
+    return module_names_from_entries(member_parts, top_level)
+
+
 @dataclass
 class EnvironmentIndex:
     """Installed distribution metadata for the environment ca9 analyzes."""
@@ -429,15 +575,30 @@ class EnvironmentIndex:
     distributions: dict[str, importlib.metadata.Distribution] = field(default_factory=dict)
     available: bool = True
     _module_names: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    _wheel_module_names: dict[str, tuple[str, ...]] = field(default_factory=dict)
     _resolutions: dict[str, ImportNameResolution] = field(default_factory=dict)
 
     @classmethod
-    def from_environment(cls) -> EnvironmentIndex:
+    def from_environment(cls, extra_paths: Iterable[str] = ()) -> EnvironmentIndex:
         index = cls()
+        extra = [p for p in extra_paths if p]
+        # Prefer repo-local virtualenv metadata first (if provided), then ambient sys.path.
+        if extra:
+            try:
+                for dist in importlib.metadata.distributions(path=extra):
+                    try:
+                        name = dist.metadata["Name"]
+                    except Exception:
+                        continue
+                    if name:
+                        index.distributions.setdefault(canonicalize_name(name), dist)
+            except Exception:
+                pass
         try:
             dists = list(importlib.metadata.distributions())
         except Exception:
-            index.available = False
+            if not index.distributions:
+                index.available = False
             return index
         for dist in dists:
             try:
@@ -449,6 +610,13 @@ class EnvironmentIndex:
             # First match on sys.path wins, matching what an import would load.
             index.distributions.setdefault(canonicalize_name(name), dist)
         return index
+
+    def register_wheel_names(self, package_name: str, names: Iterable[str]) -> None:
+        key = canonicalize_name(package_name)
+        cleaned = tuple(sorted({n for n in names if n}))
+        if cleaned:
+            self._wheel_module_names[key] = cleaned
+            self._resolutions.pop(key, None)
 
     def is_installed(self, package_name: str) -> bool:
         return canonicalize_name(package_name) in self.distributions
@@ -517,26 +685,37 @@ class EnvironmentIndex:
         elif curated:
             resolution = ImportNameResolution(key, curated, "curated", installed)
         else:
-            resolution = ImportNameResolution(key, (guess,), "guessed", installed)
+            wheel_names = self._wheel_module_names.get(key) or _read_wheel_import_cache(key)
+            if wheel_names:
+                ordered = sorted(
+                    wheel_names, key=lambda name: (name.lower() != guess.lower(), name)
+                )
+                resolution = ImportNameResolution(key, tuple(ordered), "wheel_metadata", installed)
+            else:
+                resolution = ImportNameResolution(key, (guess,), "guessed", installed)
 
         self._resolutions[key] = resolution
         return resolution
 
 
 _INDEX: EnvironmentIndex | None = None
+_EXTRA_SITE_PATHS: tuple[str, ...] = ()
 
 
 def environment_index() -> EnvironmentIndex:
     global _INDEX
     if _INDEX is None:
-        _INDEX = EnvironmentIndex.from_environment()
+        _INDEX = EnvironmentIndex.from_environment(extra_paths=_EXTRA_SITE_PATHS)
     return _INDEX
 
 
-def reset_environment_index() -> None:
-    """Forget cached metadata so the next lookup sees the current environment."""
-    global _INDEX
+def reset_environment_index(repo_path: Path | None = None) -> None:
+    """Forget cached metadata so the next lookup sees the current environment (and optional repo venv)."""
+    global _INDEX, _EXTRA_SITE_PATHS
     _INDEX = None
+    _EXTRA_SITE_PATHS = (
+        tuple(discover_repo_venv_site_packages(repo_path)) if repo_path is not None else ()
+    )
 
 
 def resolve_import_names(package_name: str) -> ImportNameResolution:

@@ -12,6 +12,7 @@ class AffectedComponent:
     confidence: str = "low"
     extraction_source: str = ""
     warnings: tuple[str, ...] = ()
+    affected_symbols: tuple[str, ...] = ()
 
 
 class Verdict(enum.Enum):

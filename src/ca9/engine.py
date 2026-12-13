@@ -26,6 +26,7 @@ from ca9.analysis.coverage_reader import (
 )
 from ca9.analysis.import_names import (
     EnvironmentIndex,
+    discover_repo_venv_site_packages,
     environment_index,
     reset_environment_index,
 )
@@ -35,10 +36,12 @@ from ca9.analysis.indirect_use import (
     scan_repo_references,
 )
 from ca9.analysis.package_imports import submodules_loaded_by_package
+from ca9.analysis.transitive_calls import find_transitive_api_usage
 from ca9.analysis.vuln_matcher import extract_affected_component
 from ca9.intel_rules import VulnIntelResolution, resolve_vuln_intel
 from ca9.models import (
     AffectedComponent,
+    ApiTarget,
     ApiUsageHit,
     Evidence,
     Report,
@@ -299,7 +302,10 @@ def collect_evidence(
         intel_rule_ids = tuple(intel.rule_ids)
         if intel.api_targets:
             api_targets_fqnames = tuple(t.fqname for t in intel.api_targets)
+    elif component.affected_symbols:
+        api_targets_fqnames = tuple(component.affected_symbols)
 
+    if api_targets_fqnames:
         if api_hits is not None:
             api_usage_hits = tuple(api_hits)
             call_hits = [h for h in api_hits if h.match_type != "symbol_reference"]
@@ -318,7 +324,7 @@ def collect_evidence(
                         },
                     )
                     api_call_sites_covered = sites_covered
-        elif intel.api_targets:
+        else:
             api_usage_seen = None
 
     return Evidence(
@@ -759,6 +765,38 @@ def _inconclusive_coverage(
     )
 
 
+def _component_api_targets(
+    vuln: Vulnerability,
+    component: AffectedComponent,
+) -> list[ApiTarget]:
+    """Synthesize exact ApiTarget entries from commit-patch extracted symbols."""
+    targets: list[ApiTarget] = []
+    for fqname in component.affected_symbols:
+        parts = fqname.split(".")
+        if len(parts) < 2:
+            continue
+        leaf = parts[-1]
+        parent = parts[-2]
+        if leaf and leaf[0].isupper():
+            kind = "class"
+        elif parent and parent[0].isupper():
+            kind = "method"
+        else:
+            kind = "function"
+        module = ".".join(parts[:-1])
+        targets.append(
+            ApiTarget(
+                package=vuln.package_name,
+                fqname=fqname,
+                kind=kind,
+                module=module,
+                symbol=leaf,
+                rule_id="commit_patch_symbol",
+            )
+        )
+    return targets
+
+
 def analyze(
     vulnerabilities: list[Vulnerability],
     repo_path: Path,
@@ -769,8 +807,8 @@ def analyze(
     threat_intel: bool = False,
     otel_traces_path: Path | None = None,
 ) -> Report:
-    # Read installed metadata fresh for each analysis.
-    reset_environment_index()
+    # Read installed metadata fresh for each analysis (including repo-local venv metadata).
+    reset_environment_index(repo_path=repo_path)
     repo_imports, source_warning = scan_repo_imports(repo_path)
     declared_direct_deps = discover_declared_dependencies(repo_path)
     transitive_deps, dependency_graph_available = resolve_transitive_deps(repo_imports)
@@ -791,13 +829,22 @@ def analyze(
         coverage_completeness = get_coverage_completeness(coverage_data)
 
     vuln_intel: dict[str, VulnIntelResolution] = {}
-    all_api_targets = []
+    vuln_components: dict[str, AffectedComponent] = {}
+    vuln_targets: dict[str, list[ApiTarget]] = {}
+    all_api_targets: list[ApiTarget] = []
     seen_fqnames: set[str] = set()
 
     for vuln in vulnerabilities:
         intel = resolve_vuln_intel(vuln)
         vuln_intel[vuln.id] = intel
-        for t in intel.api_targets:
+        targets = list(intel.api_targets)
+        if normalize_ecosystem(vuln.ecosystem) == "pypi":
+            component = extract_affected_component(vuln)
+            vuln_components[vuln.id] = component
+            if not targets and component.affected_symbols:
+                targets = _component_api_targets(vuln, component)
+        vuln_targets[vuln.id] = targets
+        for t in targets:
             if t.fqname not in seen_fqnames:
                 seen_fqnames.add(t.fqname)
                 all_api_targets.append(t)
@@ -807,6 +854,18 @@ def analyze(
         all_hits = find_api_usage(repo_path, all_api_targets)
         for hit in all_hits:
             hits_by_target.setdefault(hit.matched_target, []).append(hit)
+
+        # Demand-driven transitive call-graph stitching for targets without direct call hits
+        unmatched_targets = [t for t in all_api_targets if t.fqname not in hits_by_target]
+        if unmatched_targets:
+            search_path = [*discover_repo_venv_site_packages(repo_path), *sys.path]
+            transitive_hits = find_transitive_api_usage(
+                repo_path,
+                unmatched_targets,
+                search_path=search_path,
+            )
+            for hit in transitive_hits:
+                hits_by_target.setdefault(hit.matched_target, []).append(hit)
 
     threat_intel_data: dict[str, object] = {}
     if threat_intel:
@@ -847,14 +906,15 @@ def analyze(
 
         import_names = environment_index().resolve(vuln.package_name).names
         import_name = import_names[0]
-        component = extract_affected_component(vuln)
+        component = vuln_components.get(vuln.id) or extract_affected_component(vuln)
 
         intel = vuln_intel.get(vuln.id)
 
         vuln_api_hits: list[ApiUsageHit] | None = None
-        if intel and intel.api_targets:
+        targets_for_vuln = vuln_targets.get(vuln.id) or []
+        if targets_for_vuln:
             vuln_api_hits = []
-            for t in intel.api_targets:
+            for t in targets_for_vuln:
                 vuln_api_hits.extend(hits_by_target.get(t.fqname, []))
 
         ti_data = threat_intel_data.get(vuln.id) if threat_intel_data else None

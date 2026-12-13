@@ -110,6 +110,9 @@ def _extract_route_path(decorator: ast.expr) -> str:
     return ""
 
 
+_FLASK_ROUTE_METHODS = {"route", "get", "post", "put", "delete", "patch"}
+
+
 def _detect_flask_routes(
     tree: ast.Module, apps: dict[str, str], module_name: str, file_path: str
 ) -> list[EntryPoint]:
@@ -126,7 +129,7 @@ def _detect_flask_routes(
             func = dec.func
             if not isinstance(func, ast.Attribute):
                 continue
-            if func.attr != "route":
+            if func.attr not in _FLASK_ROUTE_METHODS:
                 continue
             if isinstance(func.value, ast.Name) and func.value.id in flask_vars:
                 qname = f"{module_name}.{node.name}"

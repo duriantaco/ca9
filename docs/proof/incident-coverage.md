@@ -111,7 +111,15 @@ pytest tests/test_ci_publish_rules.py -v
   case (`@subql/common`) uses the live artifact.
 - **229 benign npm/PyPI releases** (127 popular + 52 held-out + 50 new packages) to measure
   false-positive rates alongside adversarial bypass/evasion unit suites
-  (`tests/test_upgrade_review_bypasses.py`, `tests/test_upgrade_review_evasions.py`).
+  (`tests/test_upgrade_review_bypasses.py`, `tests/test_upgrade_review_evasions.py`,
+  `tests/test_accuracy_enhancements.py`).
+- **Offline adversarial mutation scorecard (`python scripts/upgrade_review_eval.py mutate`):**
+  Tests JS and Python exfiltration/file-exec payloads across verbatim baselines and evasion
+  mutations (`string_split`, `computed_prop`, `atob_base64`, `from_char_code`, `array_join`)
+  plus benign controls — verifying **7/7 verbatim recall**, **11/11 mutated evasion recall**,
+  and **0/3 benign false positives** offline. Note: newly hardcoded external `bcc` recipients
+  (e.g. `phan@giftshop.club`) now block as `new_exfiltration_host`, while RFC 2606 placeholders
+  (`example.invalid`) remain quiet.
 
 ## Adversarial Agent & IDE Config Suite
 
