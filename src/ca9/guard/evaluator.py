@@ -18,6 +18,7 @@ from packaging.utils import canonicalize_name
 from ca9 import api
 from ca9.agent_config import impersonation
 from ca9.guard.parser import PackageIntent, extract_package_intents
+from ca9.realtime_alerts import load_recent_alerts, match_recent_alerts
 
 try:
     import tomllib
@@ -799,7 +800,50 @@ def _evaluate_intents(
     # Offline local feed checks: OSV malware + hourly Sentinel early warnings
     # Including unpinned-package checks so `pip install evil-py` / `npm install popular-js`
     # cannot silently bypass version-scoped malware or Sentinel alerts!
-    findings.extend(_check_offline_feeds(registry_intents, feed_dir=feed_dir, strict=strict))
+    offline_findings = _check_offline_feeds(registry_intents, feed_dir=feed_dir, strict=strict)
+    findings.extend(offline_findings)
+
+    # Lightweight real-time delta alert check (5-min ETag-cached alerts-recent.json;
+    # uses cached alerts only when offline=True, never blocks on network failures).
+    already_flagged = {f.target.lower() for f in offline_findings}
+    recent_alerts = load_recent_alerts(offline=offline, cache_dir=cache_dir)
+    if recent_alerts:
+        pkg_dicts = [
+            {"ecosystem": i.ecosystem, "name": i.name, "version": i.version}
+            for i in registry_intents
+        ]
+        for hit in match_recent_alerts(pkg_dicts, recent_alerts):
+            eco = hit["ecosystem"]
+            name = hit["name"]
+            ver = hit["alert_version"]
+            target_label = f"{eco}:{name}" + ("" if hit["unpinned"] else f"@{hit['version']}")
+            if (
+                target_label.lower() in already_flagged
+                or f"{eco}:{name}@{ver}".lower() in already_flagged
+            ):
+                continue
+            verdict = hit["verdict"]
+            sandbox_confirmed = hit["sandbox_confirmed"]
+            action = "block" if (verdict == "block" or sandbox_confirmed or strict) else "warn"
+            kinds_str = ", ".join(hit["kinds"][:3]) or "suspicious_release"
+            prefix = (
+                "Sandbox-confirmed zero-day" if sandbox_confirmed else "Real-time Sentinel alert"
+            )
+            reason = (
+                f"{prefix}: {name}@{ver} flagged ({kinds_str})."
+                if not hit["unpinned"]
+                else f"{prefix}: unpinned install of {name} may pull flagged release {ver} ({kinds_str})."
+            )
+            findings.append(
+                GuardFinding(
+                    action=action,
+                    code="realtime_sentinel_alert",
+                    target=target_label,
+                    reason=reason,
+                    remediation=(f"Do not install {name}@{ver}; pin a verified earlier release."),
+                    evidence=hit,
+                )
+            )
 
     # Online fast checks + brand impersonation (suppressed on established packages)
     checked_history: dict[tuple[str, str], dict[str, Any]] = {}

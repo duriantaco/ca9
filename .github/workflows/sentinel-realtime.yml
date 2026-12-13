@@ -1,0 +1,104 @@
+name: Sentinel real-time alerts
+
+# Fast-loop whole-registry firehose (npm _changes + PyPI RSS) running every 10 minutes.
+# Publishes the compact ca9.alerts.v1 delta feed (`alerts-recent.json`) to the `feed`
+# branch for ETag-conditional polling by `ca9 guard` without rebuilding OSV datasets.
+#
+# Strict trust boundary (matching feed.yml):
+#   - `scan` runs project code and third-party artifact inspection with `contents: read`.
+#   - `publish` runs no project code and holds `contents: write` + `attestations: write`.
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-feed
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install ca9
+        run: pip install -e .
+
+      - name: Fetch previous alerts cursor from feed branch
+        run: |
+          set -eu
+          mkdir -p realtime_build
+          git fetch origin feed || true
+          git show origin/feed:alerts-recent.json > realtime_build/prev-alerts.json 2>/dev/null \
+            || echo '{}' > realtime_build/prev-alerts.json
+
+      - name: Run whole-registry firehose scan (static, zero execution)
+        run: |
+          set -euo pipefail
+          python scripts/sentinel.py firehose \
+            --previous-alerts realtime_build/prev-alerts.json \
+            --alerts-out realtime_build/alerts-recent.json \
+            --sandbox-queue-out realtime_build/sandbox-queue.json \
+            --max-reviews 40 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload delta alerts artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: realtime-alerts
+          path: realtime_build/alerts-recent.json
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download delta alerts artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: realtime-alerts
+          path: realtime_build
+
+      - name: Attest delta alerts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: realtime_build/alerts-recent.json
+
+      - name: Publish alerts-recent.json to feed branch
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          workdir="$(mktemp -d)"
+          git init -q "$workdir"
+          cd "$workdir"
+          git remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git fetch --depth 1 origin feed || true
+          git show origin/feed:latest.json > latest.json 2>/dev/null || true
+          git show origin/feed:manifest.json > manifest.json 2>/dev/null || true
+          cp "$GITHUB_WORKSPACE/realtime_build/alerts-recent.json" alerts-recent.json
+          git checkout -q --orphan feed
+          git add alerts-recent.json
+          [ -f latest.json ] && git add latest.json || true
+          [ -f manifest.json ] && git add manifest.json || true
+          git -c user.name="ca9-feed-bot" \
+              -c user.email="ca9-feed-bot@users.noreply.github.com" \
+              commit -qm "alerts: update $(date -u +%FT%TZ)"
+          git push -f origin HEAD:feed
