@@ -1,0 +1,118 @@
+{
+  "built_at": "2027-01-02T11:25:41Z",
+  "expires_at": "2027-01-09T11:25:41Z",
+  "malware_counts": {
+    "npm-malware": 240070,
+    "pypi-malware": 18116
+  },
+  "malware_range_counts": {
+    "npm-malware-ranges": 1405,
+    "pypi-malware-ranges": 14
+  },
+  "malware_stats": {
+    "npm-malware": {
+      "bounded_skipped": 806,
+      "cwe506_records": 391,
+      "malicious_records": 226771,
+      "versioned": 15819,
+      "whole_package": 210266,
+      "withdrawn_skipped": 334
+    },
+    "npm-malware-ranges": {
+      "range_unusable": 0,
+      "ranged": 1405
+    },
+    "pypi-malware": {
+      "bounded_skipped": 4,
+      "cwe506_records": 13,
+      "malicious_records": 12390,
+      "versioned": 5986,
+      "whole_package": 6408,
+      "withdrawn_skipped": 26
+    },
+    "pypi-malware-ranges": {
+      "range_unusable": 0,
+      "ranged": 14
+    }
+  },
+  "osv_built_at": "2027-01-02T11:25:41Z",
+  "osv_reason": "the previous OSV data is 12.7h old (rebuild every 6h)",
+  "osv_rebuilt": true,
+  "schema": "ca9.feed.v1",
+  "sentinel": {
+    "npm": {
+      "abandoned": 0,
+      "allowlisted": 0,
+      "budget_hit": false,
+      "checked": 4997,
+      "complete": false,
+      "deferred": 0,
+      "dropped_entries": 0,
+      "elapsed_seconds": 184.0,
+      "entries": 16,
+      "expired_entries": 0,
+      "failed_reasons": {
+        "registry_unreachable": 1
+      },
+      "flagged": 0,
+      "incomplete": 1,
+      "lagging": 0,
+      "metadata_errors": 0,
+      "new_versions": 70,
+      "not_found": 3,
+      "not_reached": 0,
+      "pending": 1,
+      "prereleases_skipped": 51,
+      "reviewed": 18,
+      "run_at": "2027-01-02T11:26:05Z",
+      "unchanged": 4953,
+      "unpublished": 0,
+      "watched": 5000,
+      "watermark_source": "previous",
+      "window": {
+        "since": "2027-01-02T03:06:39Z",
+        "until": "2027-01-02T11:06:05Z"
+      }
+    },
+    "pypi": {
+      "abandoned": 0,
+      "allowlisted": 0,
+      "budget_hit": false,
+      "checked": 4998,
+      "complete": true,
+      "deferred": 0,
+      "dropped_entries": 0,
+      "elapsed_seconds": 184.0,
+      "entries": 22,
+      "expired_entries": 0,
+      "failed_reasons": {},
+      "flagged": 0,
+      "incomplete": 0,
+      "lagging": 0,
+      "metadata_errors": 0,
+      "new_versions": 30,
+      "not_found": 2,
+      "not_reached": 0,
+      "pending": 0,
+      "prereleases_skipped": 6,
+      "reviewed": 24,
+      "run_at": "2027-01-02T11:26:05Z",
+      "unchanged": 4919,
+      "unpublished": 0,
+      "watched": 5000,
+      "watermark_source": "previous",
+      "window": {
+        "since": "2027-01-02T03:06:39Z",
+        "until": "2027-01-02T11:06:05Z"
+      }
+    }
+  },
+  "sources": {
+    "PyPI": "https://osv-vulnerabilities.storage.googleapis.com/PyPI/all.zip",
+    "npm": "https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip"
+  },
+  "suspicious_counts": {
+    "npm-suspicious": 16,
+    "pypi-suspicious": 22
+  }
+}
